@@ -46,7 +46,7 @@ Or download a package yourself from the
 | `.rpm` | Fedora, openSUSE and relatives |
 
 The AppImage looks for a new version when it starts and can update itself.
-**Settings → Installation → Install** adds it to your application menu.
+**Settings → About Sobre → Install** adds it to your application menu.
 
 Linux on x86-64 only, for now.
 
@@ -276,11 +276,12 @@ receipt with an attachment and a phishing example that shows the warnings.
 
 - **On first launch**, choose **Skip for now, open the demo account** in the
   add-account dialog.
-- **Later**, use **Settings → Demo mailbox**, or start Sobre with `--demo`.
+- **Later**, use **Settings → About Sobre → Open the demo mailbox**, or
+  start Sobre with `--demo`.
 
 While the demo is open your own accounts are closed and nothing in them
-changes. Sending and unsubscribing are switched off there. **Settings → Demo
-mailbox → Back to my mail** returns you to your accounts. It is also handy for
+changes. Sending and unsubscribing are switched off there. **Settings → Leave
+the demo** returns you to your accounts. It is also handy for
 screenshots.
 
 ## Troubleshooting

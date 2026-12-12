@@ -13,7 +13,6 @@
   import Gate from "$lib/components/Gate.svelte";
   import MessageList from "$lib/components/MessageList.svelte";
   import Reader from "$lib/components/Reader.svelte";
-  import StatsDialog from "$lib/components/StatsDialog.svelte";
   import SettingsDialog from "$lib/components/SettingsDialog.svelte";
 
   let listWidth = $state(380);
@@ -103,7 +102,6 @@
   </div>
   {#if app.compose}{#key app.compose}<Compose init={app.compose} onclose={() => (app.compose = null)} />{/key}{/if}
   {#if app.dialog === "settings"}<SettingsDialog />{/if}
-  {#if app.dialog === "stats"}<StatsDialog />{/if}
   {#if app.dialog === "account"}<AccountSetup onclose={() => (app.dialog = null)} />{/if}
 {/if}
 

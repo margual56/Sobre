@@ -56,7 +56,7 @@ export const app = $state({
   outbox: [] as Outgoing[],
   toasts: [] as Toast[],
   compose: null as ComposeInit | null,
-  dialog: null as null | "settings" | "account" | "stats",
+  dialog: null as null | "settings" | "account",
   link: null as string | null,
   theme: "system" as Theme,
   dark: false,

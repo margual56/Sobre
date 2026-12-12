@@ -1,10 +1,16 @@
 <script lang="ts">
   import { app } from "$lib/app.svelte";
+
+  function keys(e: KeyboardEvent) {
+    if (e.key !== "Escape") return;
+    e.stopPropagation();
+    app.question?.answer(false);
+  }
 </script>
 
 {#if app.question}
   <!-- svelte-ignore a11y_no_static_element_interactions -->
-  <div class="overlay top" onkeydown={(e) => e.key === "Escape" && app.question?.answer(false)}>
+  <div class="overlay top" onkeydown={keys}>
     <div class="modal ask">
       <p class="selectable">{app.question.text}</p>
       <div class="row end">
