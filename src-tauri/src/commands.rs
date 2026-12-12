@@ -16,7 +16,7 @@ use crate::{
         store::{self, Account, Folder, ListQuery, MessageRow},
     },
     icons,
-    mail::{imap, ops, parse, smtp, sync},
+    mail::{drafts, imap, ops, parse, smtp, sync},
     render::{protocol, sanitize::ORIGIN, RenderKind, View},
     state::{AppState, SyncCmd},
     trust::auth::AuthReport,
@@ -652,24 +652,31 @@ pub async fn save_attachment(
     Ok(Some(path.display().to_string()))
 }
 
+/// Write decrypted data to a file only this user can read, in memory where the
+/// system allows it. It is removed when the app exits or locks.
+fn write_private(state: &AppState, name: &str, data: &[u8]) -> Result<std::path::PathBuf> {
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let dir = base.join(format!("sobre-{}", key::to_hex(&key::random_bytes::<8>())));
+    std::fs::DirBuilder::new().recursive(true).create(&dir)?;
+    std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+    let path = dir.join(name);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)?;
+    file.write_all(data)?;
+    state.temp_files.lock().unwrap().push(path.clone());
+    Ok(path)
+}
+
 #[tauri::command]
 pub fn open_attachment(app: AppHandle, state: Shared, id: i64, index: u32) -> Cmd<()> {
     fail((|| {
         let (name, data) = attachment_bytes(&state, id, index)?;
-        let base = std::env::var_os("XDG_RUNTIME_DIR")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
-        let dir = base.join(format!("sobre-{}", key::to_hex(&key::random_bytes::<8>())));
-        std::fs::DirBuilder::new().recursive(true).create(&dir)?;
-        std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
-        let path = dir.join(name);
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)?;
-        file.write_all(&data)?;
-        state.temp_files.lock().unwrap().push(path.clone());
+        let path = write_private(&state, &name, &data)?;
         app.opener()
             .open_path(path.to_string_lossy(), None::<&str>)
             .context("opening the attachment")?;
@@ -688,6 +695,54 @@ pub async fn pick_files(app: AppHandle) -> Cmd<Vec<String>> {
         .filter_map(|p| p.into_path().ok())
         .map(|p| p.display().to_string())
         .collect())
+}
+
+/// Save a draft over its previous version. Returns the id of this version.
+#[tauri::command]
+pub async fn save_draft(
+    state: Shared<'_>,
+    draft: smtp::Draft,
+    replaces: Option<String>,
+) -> Cmd<String> {
+    let account_id = draft.account_id;
+    let id = fail(state.with_db(|c| {
+        let account =
+            store::account(c, account_id)?.ok_or_else(|| anyhow!("pick an account first"))?;
+        drafts::save(c, &account, &draft, replaces.as_deref())
+    }))?;
+    state.poke(account_id);
+    state.emit(crate::state::Event::MailChanged { account_id });
+    Ok(id)
+}
+
+#[tauri::command]
+pub fn discard_draft(state: Shared, account_id: i64, draft_id: String) -> Cmd<()> {
+    fail(drafts::discard(&state, account_id, &draft_id))
+}
+
+/// Read a message from the drafts folder back into the compose window.
+#[tauri::command]
+pub async fn open_draft(state: Shared<'_>, id: i64) -> Cmd<drafts::Saved> {
+    let state = state.inner().clone();
+    fail(
+        async {
+            let raw = sync::fetch_body_now(&state, id).await?;
+            let row = state
+                .with_db(|c| store::message(c, id))?
+                .ok_or_else(|| anyhow!("message not found"))?;
+            let attached = parse::parse(&raw)
+                .map(|m| parse::attachments(&m))
+                .unwrap_or_default();
+            let mut files = Vec::new();
+            for a in attached {
+                let (name, data) = attachment_bytes(&state, id, a.index)?;
+                let path = write_private(&state, &name, &data)?;
+                files.push(path.to_string_lossy().into_owned());
+            }
+            state.with_db(|c| drafts::load(c, row.account_id, &raw, files))
+        }
+        .await,
+    )
 }
 
 #[tauri::command]
@@ -717,6 +772,11 @@ pub async fn send_message(state: Shared<'_>, draft: smtp::Draft) -> Cmd<()> {
                     .is_some()
             {
                 ops::enqueue(&state, account.id, &ops::append_op("sent", &raw))?;
+            }
+            if let Some(id) = &draft.draft_id {
+                drafts::discard(&state, account.id, id)
+                    .map_err(|e| log::warn!("removing the sent draft: {e:#}"))
+                    .ok();
             }
             if let Some(id) = draft.reply_to_id {
                 actions::set_flag(&state, &[id], "answered", true).ok();

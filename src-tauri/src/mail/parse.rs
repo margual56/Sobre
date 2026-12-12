@@ -32,7 +32,7 @@ pub fn parse(raw: &[u8]) -> Option<Message<'_>> {
     MessageParser::default().parse(raw)
 }
 
-fn contacts(addr: Option<&mail_parser::Address>) -> Vec<Contact> {
+pub fn contacts(addr: Option<&mail_parser::Address>) -> Vec<Contact> {
     addr.map(|a| {
         a.iter()
             .filter_map(|x| {

@@ -5,6 +5,10 @@ use serde::{Deserialize, Serialize};
 use super::{now, threads};
 use crate::mail::parse::{Contact, Envelope};
 
+/// Messages that exist only here, such as a draft waiting to be uploaded, are
+/// numbered from this value so that they never collide with the server's UIDs.
+pub const LOCAL_UID: u32 = 0xF000_0000;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Account {
     pub id: i64,
@@ -180,6 +184,44 @@ pub fn clear_folder(conn: &Connection, folder_id: i64) -> Result<()> {
     )?;
     conn.execute("DELETE FROM messages WHERE folder_id = ?1", [folder_id])?;
     Ok(())
+}
+
+/// Forget what was downloaded for a folder, but keep messages that exist only here.
+pub fn clear_downloaded(conn: &Connection, folder_id: i64) -> Result<()> {
+    let downloaded: Vec<i64> = local_uids(conn, folder_id)?
+        .into_iter()
+        .filter(|(_, uid)| *uid < LOCAL_UID)
+        .map(|(id, _)| id)
+        .collect();
+    delete_messages(conn, &downloaded)
+}
+
+pub fn next_local_uid(conn: &Connection, folder_id: i64) -> Result<u32> {
+    Ok(conn.query_row(
+        "SELECT max(coalesce(max(uid) + 1, 0), ?2) FROM messages WHERE folder_id = ?1",
+        params![folder_id, LOCAL_UID],
+        |r| r.get(0),
+    )?)
+}
+
+/// Find messages by Message-ID in the folder of an account with this role.
+pub fn find_by_message_id(
+    conn: &Connection,
+    account_id: i64,
+    role: Option<&str>,
+    message_id: &str,
+) -> Result<Vec<(i64, u32)>> {
+    let mut stmt = conn.prepare(
+        "SELECT m.id, m.uid FROM messages m JOIN folders f ON f.id = m.folder_id
+         WHERE m.account_id = ?1 AND m.message_id = ?3 AND (?2 IS NULL OR f.role = ?2)
+         ORDER BY m.id",
+    )?;
+    let rows = stmt
+        .query_map(params![account_id, role, message_id], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(rows)
 }
 
 pub fn set_uidvalidity(conn: &Connection, folder_id: i64, value: i64) -> Result<()> {

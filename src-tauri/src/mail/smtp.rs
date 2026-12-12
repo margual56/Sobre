@@ -2,7 +2,11 @@ use std::path::Path;
 
 use anyhow::{anyhow, bail, Context, Result};
 use lettre::{
-    message::{header::ContentType, Attachment, Mailbox, MultiPart, SinglePart},
+    address::Envelope,
+    message::{
+        header::{ContentType, HeaderName, HeaderValue},
+        Attachment, Mailbox, MessageBuilder, MultiPart, SinglePart,
+    },
     transport::smtp::authentication::{Credentials, Mechanism},
     AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor,
 };
@@ -37,7 +41,13 @@ pub struct Draft {
     /// The message being answered, to flag it afterwards.
     #[serde(default)]
     pub reply_to_id: Option<i64>,
+    /// The saved draft this message started as, to remove it once sent.
+    #[serde(default)]
+    pub draft_id: Option<String>,
 }
+
+/// Marks a saved draft that is to be sent as markdown.
+pub const FORMAT_HEADER: &str = "X-Sobre-Format";
 
 fn mailbox(text: &str) -> Result<Mailbox> {
     text.trim()
@@ -92,6 +102,48 @@ pub fn build(account: &Account, draft: &Draft) -> Result<Message> {
     {
         bail!("add at least one recipient");
     }
+    let mut builder = headers(account, draft)?;
+    for to in draft.to.iter().filter(|a| !a.trim().is_empty()) {
+        builder = builder.to(mailbox(to)?);
+    }
+    for cc in draft.cc.iter().filter(|a| !a.trim().is_empty()) {
+        builder = builder.cc(mailbox(cc)?);
+    }
+    for bcc in draft.bcc.iter().filter(|a| !a.trim().is_empty()) {
+        builder = builder.bcc(mailbox(bcc)?);
+    }
+    Ok(builder.multipart(content(draft, draft.markdown)?)?)
+}
+
+/// Build a message to keep in the drafts folder. Unlike `build` it needs no
+/// recipients, skips addresses that are not valid yet and keeps Bcc.
+pub fn build_draft(account: &Account, draft: &Draft) -> Result<Message> {
+    let own = account
+        .email
+        .parse()
+        .map_err(|e| anyhow!("account address is invalid: {e}"))?;
+    let mut builder = headers(account, draft)?
+        .keep_bcc()
+        .envelope(Envelope::new(None, vec![own])?);
+    for to in draft.to.iter().filter_map(|a| mailbox(a).ok()) {
+        builder = builder.to(to);
+    }
+    for cc in draft.cc.iter().filter_map(|a| mailbox(a).ok()) {
+        builder = builder.cc(cc);
+    }
+    for bcc in draft.bcc.iter().filter_map(|a| mailbox(a).ok()) {
+        builder = builder.bcc(bcc);
+    }
+    if draft.markdown {
+        builder = builder.raw_header(HeaderValue::new(
+            HeaderName::new_from_ascii_str(FORMAT_HEADER),
+            "markdown".into(),
+        ));
+    }
+    Ok(builder.multipart(content(draft, false)?)?)
+}
+
+fn headers(account: &Account, draft: &Draft) -> Result<MessageBuilder> {
     let from_addr = account
         .email
         .parse()
@@ -108,15 +160,6 @@ pub fn build(account: &Account, draft: &Draft) -> Result<Message> {
             "<{}@{domain}>",
             key::to_hex(&key::random_bytes::<16>())
         )));
-    for to in draft.to.iter().filter(|a| !a.trim().is_empty()) {
-        builder = builder.to(mailbox(to)?);
-    }
-    for cc in draft.cc.iter().filter(|a| !a.trim().is_empty()) {
-        builder = builder.cc(mailbox(cc)?);
-    }
-    for bcc in draft.bcc.iter().filter(|a| !a.trim().is_empty()) {
-        builder = builder.bcc(mailbox(bcc)?);
-    }
     if let Some(id) = draft
         .in_reply_to
         .as_deref()
@@ -130,8 +173,12 @@ pub fn build(account: &Account, draft: &Draft) -> Result<Message> {
         };
         builder = builder.in_reply_to(id).references(references);
     }
+    Ok(builder)
+}
 
-    let text = if draft.markdown {
+/// The text and attachments of a message.
+fn content(draft: &Draft, markdown: bool) -> Result<MultiPart> {
+    let text = if markdown {
         let html = ammonia::clean(&render::markdown_to_html(&draft.body));
         let page = format!(
             "<!doctype html><html><body style=\"font-family:sans-serif\">{html}</body></html>"
@@ -141,7 +188,7 @@ pub fn build(account: &Account, draft: &Draft) -> Result<Message> {
         MultiPart::mixed().singlepart(SinglePart::plain(draft.body.clone()))
     };
     if draft.attachments.is_empty() {
-        return Ok(builder.multipart(text)?);
+        return Ok(text);
     }
     let mut mixed = MultiPart::mixed().multipart(text);
     for path in &draft.attachments {
@@ -155,7 +202,7 @@ pub fn build(account: &Account, draft: &Draft) -> Result<Message> {
         let content_type = ContentType::parse(mime_for(path)).map_err(|e| anyhow!("{e}"))?;
         mixed = mixed.singlepart(Attachment::new(name).body(data, content_type));
     }
-    Ok(builder.multipart(mixed)?)
+    Ok(mixed)
 }
 
 pub async fn send(account: &Account, login: &Login, message: Message) -> Result<()> {

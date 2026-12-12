@@ -15,6 +15,10 @@ export interface ComposeInit {
   bcc?: string;
   markdown?: boolean;
   files?: string[];
+  /** The saved draft this continues. */
+  draftId?: string | null;
+  /** Has text that was not saved before moving to another window. */
+  unsaved?: boolean;
 }
 
 export const app = $state({
@@ -311,6 +315,12 @@ export async function startCompose(kind: "new" | "reply" | "replyAll" | "forward
     references: extra.references,
     replyToId: row.id,
   };
+}
+
+/** Continue writing the draft in the reader. */
+export async function editDraft(id: number) {
+  const init = await attempt(() => api.openDraft<ComposeInit>(id));
+  if (init) app.compose = init;
 }
 
 let reloadTimer: ReturnType<typeof setTimeout> | undefined;

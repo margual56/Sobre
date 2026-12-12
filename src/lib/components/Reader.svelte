@@ -1,7 +1,7 @@
 <script lang="ts">
-  import { BellOff, Download, ExternalLink, ImageOff, Paperclip, ShieldX, TriangleAlert } from "@lucide/svelte";
+  import { BellOff, Download, ExternalLink, ImageOff, Paperclip, PenLine, ShieldX, TriangleAlert } from "@lucide/svelte";
   import { api } from "$lib/api";
-  import { app, ask, attempt, open, toast } from "$lib/app.svelte";
+  import { app, ask, attempt, editDraft, open, toast } from "$lib/app.svelte";
   import { fileSize, longDate, senderLabel, shortDate } from "$lib/format";
   import AuthBadge from "./AuthBadge.svelte";
   import Avatar from "./Avatar.svelte";
@@ -98,6 +98,7 @@
           <div class="muted small">{longDate(detail.row.date)}</div>
         </div>
         <div class="side">
+          {#if detail.row.folder_role === "drafts"}<button class="btn small primary" onclick={() => editDraft(detail.row.id)}><PenLine size={14} />Continue writing</button>{/if}
           {#if !outgoing}<AuthBadge auth={detail.auth} firstTime={detail.first_time_sender} />{/if}
           {#if detail.unsubscribe}
             <button class="btn small" disabled={unsubscribing} onclick={unsubscribe} title="Stop receiving mail from this list"><BellOff size={14} />{unsubscribing ? "Unsubscribing…" : "Unsubscribe"}</button>

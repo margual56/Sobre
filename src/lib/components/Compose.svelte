@@ -1,7 +1,7 @@
 <script lang="ts">
-  import { ExternalLink, Paperclip, Send, X } from "@lucide/svelte";
-  import { api } from "$lib/api";
-  import { app, ask, signatureBlock, type ComposeInit } from "$lib/app.svelte";
+  import { ExternalLink, Paperclip, Send, Trash2, X } from "@lucide/svelte";
+  import { api, type Draft } from "$lib/api";
+  import { app, ask, attempt, signatureBlock, toast, type ComposeInit } from "$lib/app.svelte";
   import { untrack } from "svelte";
   import { errorText } from "$lib/format";
   import RecipientInput from "./RecipientInput.svelte";
@@ -42,23 +42,99 @@
     const next = signatureBlock(accountId);
     if (!signature) body += next;
     else if (body.includes(signature)) body = body.replace(signature, () => next);
-    else return;
-    signature = next;
+    if (!signature || body.includes(next)) signature = next;
   }
 
-  const dirty = () => body.trim() !== init.body.trim() || to.join() !== list(init.to).join() || subject !== init.subject || files.length > 0;
+  const message = (): Draft => ({
+    account_id: accountId,
+    to: $state.snapshot(to),
+    cc: $state.snapshot(cc),
+    bcc: $state.snapshot(bcc),
+    subject,
+    body,
+    markdown,
+    in_reply_to: init.inReplyTo,
+    references: init.references,
+    attachments: $state.snapshot(files),
+    reply_to_id: init.replyToId,
+    draft_id: draftId,
+  });
+  const content = () => JSON.stringify([accountId, to, cc, bcc, subject, body, markdown, files]);
+
+  const AUTOSAVE_MS = 20_000;
+  // Every save uploads the attachments again.
+  const AUTOSAVE_FILES_MS = 120_000;
+  let draftId = init.draftId ?? null;
+  let draftAccount = untrack(() => accountId);
+  let saved = init.unsaved ? "" : untrack(content);
+  let lastSave = Date.now();
+  let saving: Promise<void> = Promise.resolve();
+  let savedAt = $state("");
+  let done = false;
+
+  /** A draft saved under another sender is in the wrong mailbox; remove it there. */
+  async function dropForeignDraft() {
+    if (draftId === null || draftAccount === accountId) return;
+    await api.discardDraft(draftAccount, draftId);
+    draftId = null;
+  }
+
+  /** Save to the drafts folder if anything changed. Saves run one at a time. */
+  function save(): Promise<void> {
+    const next = saving.then(async () => {
+      const now = content();
+      if (done || now === saved) return;
+      await dropForeignDraft();
+      const draft = message();
+      draftId = await api.saveDraft(draft, draftId);
+      draftAccount = draft.account_id;
+      saved = now;
+      lastSave = Date.now();
+      savedAt = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    });
+    saving = next.catch(() => {});
+    return next;
+  }
+
+  $effect(() => {
+    const timer = setInterval(() => {
+      if (sending || (files.length && Date.now() - lastSave < AUTOSAVE_FILES_MS)) return;
+      save().catch((e) => (error = `The draft could not be saved: ${errorText(e)}`));
+    }, AUTOSAVE_MS);
+    return () => clearInterval(timer);
+  });
+
+  function finish() {
+    done = true;
+    props.onclose();
+  }
 
   async function close() {
     if (sending) return;
-    if (dirty() && !(await ask("Discard this message?", "Discard"))) return;
-    props.onclose();
+    const before = draftId;
+    try {
+      await save();
+    } catch (e) {
+      if (!(await ask(`The draft could not be saved: ${errorText(e)} Close anyway and lose it?`, "Close"))) return;
+    }
+    if (draftId !== before) toast("Saved in Drafts.");
+    finish();
+  }
+
+  async function discard() {
+    if (sending) return;
+    if ((content() !== saved || draftId) && !(await ask("Discard this message?", "Discard"))) return;
+    await saving;
+    if (draftId) await attempt(() => api.discardDraft(draftAccount, draftId!));
+    finish();
   }
 
   /** Continue this draft in a window of its own. */
   async function popOut() {
     try {
-      await api.openComposeWindow({ ...init, accountId, to: to.join(", "), cc: cc.join(", "), bcc: bcc.join(", "), subject, body, markdown, files: $state.snapshot(files) });
-      props.onclose();
+      await save().catch(() => {});
+      await api.openComposeWindow({ ...init, draftId, unsaved: content() !== saved, accountId, to: to.join(", "), cc: cc.join(", "), bcc: bcc.join(", "), subject, body, markdown, files: $state.snapshot(files) });
+      finish();
     } catch (e) {
       error = errorText(e);
     }
@@ -78,20 +154,10 @@
     if (!subject.trim() && !(await ask("Send without a subject?", "Send"))) return;
     sending = true;
     try {
-      await api.send({
-        account_id: accountId,
-        to: $state.snapshot(to),
-        cc: $state.snapshot(cc),
-        bcc: $state.snapshot(bcc),
-        subject,
-        body,
-        markdown,
-        in_reply_to: init.inReplyTo,
-        references: init.references,
-        attachments: files,
-        reply_to_id: init.replyToId,
-      });
-      props.onclose();
+      await saving;
+      await dropForeignDraft();
+      await api.send(message());
+      finish();
     } catch (e) {
       error = errorText(e);
     } finally {
@@ -111,10 +177,10 @@
   <div class="compose" class:standalone>
     {#if !standalone}
       <header>
-        <b>{init.replyToId ? "Reply" : init.subject.startsWith("Fwd:") ? "Forward" : "New message"}</b>
+        <b>{init.draftId ? "Draft" : init.replyToId ? "Reply" : init.subject.startsWith("Fwd:") ? "Forward" : "New message"}</b>
         <span class="row">
           <button class="x" title="Open in a new window" onclick={popOut}><ExternalLink size={16} /></button>
-          <button class="x" title="Close (Esc)" onclick={close}><X size={18} /></button>
+          <button class="x" title="Save and close (Esc)" onclick={close}><X size={18} /></button>
         </span>
       </header>
     {/if}
@@ -150,7 +216,8 @@
       <label class="md" title="Also sends a formatted HTML version rendered from the markdown you typed">
         <input type="checkbox" bind:checked={markdown} /> Format as markdown
       </label>
-      <span class="muted hint">Ctrl+Enter to send</span>
+      <span class="muted hint">{savedAt ? `Draft saved at ${savedAt}` : "Ctrl+Enter to send"}</span>
+      <button class="x" title="Discard" onclick={discard}><Trash2 size={16} /></button>
     </footer>
   </div>
 </div>

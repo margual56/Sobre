@@ -171,8 +171,9 @@ async fn session(
                 }
             }
             Wake::NewData => {
-                ops::run_pending(state, account, &mut conn).await?;
-                if let Some(inbox) =
+                if ops::run_pending(state, account, &mut conn).await? {
+                    full_pass(state, account, &mut conn, true).await?;
+                } else if let Some(inbox) =
                     state.with_db(|c| store::folder_by_role(c, account.id, "inbox"))?
                 {
                     sync_folder(state, account, &mut conn, &inbox, true).await?;
@@ -292,7 +293,7 @@ async fn sync_folder(
     let validity = mailbox.uid_validity.map(i64::from);
     if folder.uidvalidity.is_some() && folder.uidvalidity != validity {
         // UIDs were renumbered; nothing we hold can be matched to the server.
-        state.with_db(|c| store::clear_folder(c, folder.id))?;
+        state.with_db(|c| store::clear_downloaded(c, folder.id))?;
     }
     if let Some(v) = validity {
         state.with_db(|c| store::set_uidvalidity(c, folder.id, v))?;
@@ -307,7 +308,7 @@ async fn sync_folder(
     let local = state.with_db(|c| store::local_uids(c, folder.id))?;
     let gone: Vec<i64> = local
         .iter()
-        .filter(|(_, uid)| !server.contains(uid))
+        .filter(|(_, uid)| *uid < store::LOCAL_UID && !server.contains(uid))
         .map(|(id, _)| *id)
         .collect();
     let mut changed = !gone.is_empty();

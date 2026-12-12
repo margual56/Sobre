@@ -4,10 +4,30 @@ use anyhow::{bail, Result};
 
 use crate::{
     db::store::{self, MessageRow},
-    mail::ops::{self, Op},
+    mail::{
+        drafts,
+        ops::{self, Op},
+    },
     state::{AppState, Event},
     trust::blocklist,
 };
+
+/// Messages that are not on the server yet, as (account, Message-ID).
+fn local_only(state: &AppState, ids: &[i64]) -> Result<Vec<(i64, i64, String)>> {
+    state.with_db(|c| {
+        let mut out = Vec::new();
+        for id in ids {
+            if let (Some(row), Some(extra)) =
+                (store::message(c, *id)?, store::message_extra(c, *id)?)
+            {
+                if row.uid >= store::LOCAL_UID {
+                    out.push((*id, row.account_id, extra.message_id.unwrap_or_default()));
+                }
+            }
+        }
+        Ok(out)
+    })
+}
 
 /// Group messages by (account, folder name) so each group becomes one command.
 fn grouped(state: &AppState, ids: &[i64]) -> Result<BTreeMap<(i64, String), Vec<MessageRow>>> {
@@ -55,7 +75,14 @@ pub fn set_flag(state: &AppState, ids: &[i64], flag: &str, on: bool) -> Result<(
             }
             Ok(())
         })?;
-        let uids = rows.iter().map(|r| r.uid).collect();
+        let uids: Vec<u32> = rows
+            .iter()
+            .map(|r| r.uid)
+            .filter(|uid| *uid < store::LOCAL_UID)
+            .collect();
+        if uids.is_empty() {
+            continue;
+        }
         ops::enqueue(
             state,
             *account_id,
@@ -74,6 +101,13 @@ pub fn set_flag(state: &AppState, ids: &[i64], flag: &str, on: bool) -> Result<(
 pub fn move_messages(state: &AppState, ids: &[i64], role: &str) -> Result<()> {
     if !matches!(role, "trash" | "junk" | "archive" | "inbox") {
         bail!("cannot move to {role}");
+    }
+    let local = local_only(state, ids)?;
+    if !local.is_empty() && role != "trash" {
+        bail!("this draft has not been uploaded yet");
+    }
+    for (_, account_id, message_id) in &local {
+        drafts::discard(state, *account_id, message_id)?;
     }
     let groups = grouped(state, ids)?;
     for ((account_id, folder), rows) in &groups {

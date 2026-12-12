@@ -126,6 +126,7 @@ export interface Draft {
   references: string | null;
   attachments: string[];
   reply_to_id: number | null;
+  draft_id: string | null;
 }
 
 export type Theme = "system" | "light" | "dark";
@@ -227,6 +228,9 @@ export const api = {
   openComposeWindow: (draft: unknown) => invoke<void>("open_compose_window", { draft }),
   takeComposeDraft: <T>(id: number) => invoke<T | null>("take_compose_draft", { id }),
   closeWindow: () => invoke<void>("close_window"),
+  saveDraft: (draft: Draft, replaces: string | null) => invoke<string>("save_draft", { draft, replaces }),
+  discardDraft: (accountId: number, draftId: string) => invoke<void>("discard_draft", { accountId, draftId }),
+  openDraft: <T>(id: number) => invoke<T>("open_draft", { id }),
   send: (draft: Draft) => invoke<void>("send_message", { draft }),
 
   stats: () => invoke<Stats>("get_stats"),

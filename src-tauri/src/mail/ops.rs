@@ -31,6 +31,15 @@ pub enum Op {
         role: String,
         raw: String,
     },
+    /// Upload a draft, then remove the older versions named in `replaces`.
+    SaveDraft {
+        message_id: String,
+        raw: String,
+        replaces: Vec<String>,
+    },
+    DiscardDraft {
+        message_ids: Vec<String>,
+    },
 }
 
 pub fn enqueue(state: &AppState, account_id: i64, op: &Op) -> Result<()> {
@@ -112,6 +121,85 @@ async fn apply(
                 .append(&target, Some("(\\Seen)"), None, bytes)
                 .await?;
         }
+        Op::SaveDraft {
+            message_id,
+            raw,
+            replaces,
+        } => {
+            let target = role_folder("drafts")?;
+            let bytes = STANDARD
+                .decode(raw)
+                .map_err(|e| async_imap::error::Error::No(e.to_string()))?;
+            // A retry after a lost connection must not upload it twice.
+            conn.session.select(&target).await?;
+            if find_message(conn, message_id).await?.is_empty() {
+                conn.session
+                    .append(&target, Some("(\\Draft \\Seen)"), None, bytes)
+                    .await?;
+            }
+            // The next sync downloads the uploaded copy.
+            state
+                .with_db(|c| {
+                    let rows =
+                        store::find_by_message_id(c, account.id, Some("drafts"), message_id)?;
+                    let local: Vec<i64> = rows
+                        .into_iter()
+                        .filter(|(_, uid)| *uid >= store::LOCAL_UID)
+                        .map(|(id, _)| id)
+                        .collect();
+                    store::delete_messages(c, &local)
+                })
+                .ok();
+            remove_drafts(conn, &target, replaces, role_folder("trash").ok()).await?;
+        }
+        Op::DiscardDraft { message_ids } => {
+            let target = role_folder("drafts")?;
+            remove_drafts(conn, &target, message_ids, role_folder("trash").ok()).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Find messages by Message-ID in the selected folder.
+async fn find_message(
+    conn: &mut Conn,
+    message_id: &str,
+) -> Result<Vec<u32>, async_imap::error::Error> {
+    // The id goes into a quoted string.
+    if message_id
+        .chars()
+        .any(|c| c.is_control() || c == '"' || c == '\\')
+    {
+        return Ok(Vec::new());
+    }
+    let found = conn
+        .session
+        .uid_search(format!("HEADER Message-ID \"{message_id}\""))
+        .await?;
+    Ok(found.into_iter().collect())
+}
+
+async fn remove_drafts(
+    conn: &mut Conn,
+    drafts: &str,
+    message_ids: &[String],
+    trash: Option<String>,
+) -> Result<(), async_imap::error::Error> {
+    if message_ids.is_empty() {
+        return Ok(());
+    }
+    conn.session.select(drafts).await?;
+    for id in message_ids {
+        let uids = find_message(conn, id).await?;
+        if uids.is_empty() {
+            continue;
+        }
+        match &trash {
+            // Gmail may archive expunged messages instead of deleting them.
+            Some(trash) if conn.is_gmail => imap::move_uids(conn, &uids, trash).await,
+            _ => imap::delete_uids(conn, &uids).await,
+        }
+        .map_err(to_imap_error)?;
     }
     Ok(())
 }
@@ -175,6 +263,14 @@ mod tests {
                 uids: vec![9],
             },
             append_op("sent", b"Subject: x\r\n\r\nbody"),
+            Op::SaveDraft {
+                message_id: "b@x".into(),
+                raw: String::new(),
+                replaces: vec!["a@x".into()],
+            },
+            Op::DiscardDraft {
+                message_ids: vec!["b@x".into()],
+            },
         ];
         for op in ops {
             let json = serde_json::to_string(&op).unwrap();
