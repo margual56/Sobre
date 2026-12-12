@@ -44,6 +44,29 @@ impl async_imap::Authenticator for XOAuth2 {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum Failure {
+    /// Trying again would not help.
+    #[error("{0}")]
+    Refused(String),
+    #[error("{0}")]
+    Temporary(String),
+    /// The connection is no longer usable.
+    #[error(transparent)]
+    Lost(async_imap::error::Error),
+}
+
+impl From<async_imap::error::Error> for Failure {
+    fn from(error: async_imap::error::Error) -> Self {
+        use async_imap::error::Error::{Bad, No};
+        match error {
+            No(why) | Bad(why) if is_temporary(&why) => Failure::Temporary(refusal(&why)),
+            No(why) | Bad(why) => Failure::Refused(refusal(&why)),
+            error => Failure::Lost(error),
+        }
+    }
+}
+
 pub struct Conn {
     pub session: Session,
     pub can_move: bool,
@@ -102,12 +125,15 @@ pub async fn connect(host: &str, port: u16, user: &str, login: &Login) -> Result
             .await
             .map_err(|(e, _)| e),
     }
-    .map_err(|e| match e {
-        async_imap::error::Error::No(ref why) if !is_temporary(why) => anyhow!(SignInRejected {
-            host: host.to_string(),
-            reason: refusal(why),
-        }),
-        e => anyhow!("sign-in to {host} failed: {e}"),
+    .map_err(|e| {
+        let answered_no = matches!(e, async_imap::error::Error::No(_));
+        match Failure::from(e) {
+            Failure::Refused(reason) if answered_no => anyhow!(SignInRejected {
+                host: host.to_string(),
+                reason,
+            }),
+            e => anyhow!("sign-in to {host} failed: {e}"),
+        }
     })?;
 
     let caps = session.capabilities().await?;
@@ -123,7 +149,7 @@ pub async fn connect(host: &str, port: u16, user: &str, login: &Login) -> Result
 }
 
 /// async-imap reports refusals as `code: None, info: Some("text")`.
-pub fn refusal(reported: &str) -> String {
+fn refusal(reported: &str) -> String {
     let quoted = reported
         .split_once("info: Some(")
         .and_then(|(_, rest)| rest.strip_suffix(')'));
@@ -281,7 +307,7 @@ pub fn read_flags<'a>(flags: impl Iterator<Item = Flag<'a>>) -> Flags {
     out
 }
 
-pub async fn move_uids(conn: &mut Conn, uids: &[u32], target: &str) -> Result<()> {
+pub async fn move_uids(conn: &mut Conn, uids: &[u32], target: &str) -> Result<(), Failure> {
     // async-imap already quotes the folder name.
     let set = uid_set(uids);
     if conn.can_move {
@@ -293,7 +319,7 @@ pub async fn move_uids(conn: &mut Conn, uids: &[u32], target: &str) -> Result<()
     Ok(())
 }
 
-pub async fn delete_uids(conn: &mut Conn, uids: &[u32]) -> Result<()> {
+pub async fn delete_uids(conn: &mut Conn, uids: &[u32]) -> Result<(), Failure> {
     let set = uid_set(uids);
     conn.session
         .uid_store(&set, "+FLAGS.SILENT (\\Deleted)")

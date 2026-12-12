@@ -11,7 +11,7 @@ use serde::Serialize;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 
 use super::{
-    imap::{self, Conn},
+    imap::{self, Conn, Failure},
     ops, outbox, parse,
 };
 use crate::{
@@ -386,12 +386,15 @@ async fn sync_folder(
     folder: &Folder,
     notify: bool,
 ) -> Result<()> {
-    let mailbox = match conn.session.select(&folder.name).await {
+    let mailbox = match conn
+        .session
+        .select(&folder.name)
+        .await
+        .map_err(Failure::from)
+    {
         Ok(m) => m,
-        Err(async_imap::error::Error::No(_)) | Err(async_imap::error::Error::Bad(_)) => {
-            return Ok(())
-        }
-        Err(e) => return Err(e.into()),
+        Err(Failure::Lost(e)) => return Err(e.into()),
+        Err(_) => return Ok(()),
     };
     if folder.role == "inbox" {
         conn.synced_inbox = Some(imap::size(&mailbox));
@@ -546,12 +549,15 @@ async fn search_folder(
     text: &str,
     ids: &mut Vec<i64>,
 ) -> Result<bool> {
-    let mailbox = match conn.session.examine(&folder.name).await {
+    let mailbox = match conn
+        .session
+        .examine(&folder.name)
+        .await
+        .map_err(Failure::from)
+    {
         Ok(m) => m,
-        Err(async_imap::error::Error::No(_)) | Err(async_imap::error::Error::Bad(_)) => {
-            return Ok(false)
-        }
-        Err(e) => return Err(e.into()),
+        Err(Failure::Lost(e)) => return Err(e.into()),
+        Err(_) => return Ok(false),
     };
     if mailbox.exists == 0 || imap::renumbered(folder.uidvalidity, &mailbox) {
         return Ok(false);

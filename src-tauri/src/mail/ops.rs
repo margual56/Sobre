@@ -5,7 +5,7 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    imap::{self, Conn},
+    imap::{self, Conn, Failure},
     parse,
 };
 use crate::{
@@ -147,16 +147,14 @@ async fn apply(
     account: &Account,
     conn: &mut Conn,
     op: &Op,
-) -> Result<(), async_imap::error::Error> {
+) -> Result<(), Failure> {
     let role_folder = |role: &str| {
         state
             .with_db(|c| store::folder_by_role(c, account.id, role))
             .ok()
             .flatten()
             .map(|f| f.name)
-            .ok_or_else(|| {
-                async_imap::error::Error::No(format!("this account has no {role} folder"))
-            })
+            .ok_or_else(|| Failure::Refused(format!("this account has no {role} folder")))
     };
     match op {
         Op::Flag {
@@ -185,9 +183,7 @@ async fn apply(
         } => {
             let target = role_folder(to_role)?;
             select_unchanged(conn, folder, *validity).await?;
-            imap::move_uids(conn, uids, &target)
-                .await
-                .map_err(to_imap_error)?;
+            imap::move_uids(conn, uids, &target).await?;
         }
         Op::Expunge {
             folder,
@@ -195,13 +191,13 @@ async fn apply(
             uids,
         } => {
             select_unchanged(conn, folder, *validity).await?;
-            imap::delete_uids(conn, uids).await.map_err(to_imap_error)?;
+            imap::delete_uids(conn, uids).await?;
         }
         Op::Append { role, raw } => {
             let target = role_folder(role)?;
             let bytes = STANDARD
                 .decode(raw)
-                .map_err(|e| async_imap::error::Error::No(e.to_string()))?;
+                .map_err(|e| Failure::Refused(e.to_string()))?;
             // A retry after a lost connection must not upload it twice.
             conn.session.select(&target).await?;
             let id = parse::parse(&bytes).and_then(|msg| parse::envelope(&msg).message_id);
@@ -222,7 +218,7 @@ async fn apply(
             let target = role_folder("drafts")?;
             let bytes = STANDARD
                 .decode(raw)
-                .map_err(|e| async_imap::error::Error::No(e.to_string()))?;
+                .map_err(|e| Failure::Refused(e.to_string()))?;
             conn.session.select(&target).await?;
             let mut uid = find_message(conn, message_id).await?.first().copied();
             if uid.is_none() {
@@ -251,10 +247,10 @@ async fn select_unchanged(
     conn: &mut Conn,
     folder: &str,
     validity: Option<i64>,
-) -> Result<(), async_imap::error::Error> {
+) -> Result<(), Failure> {
     let mailbox = conn.session.select(folder).await?;
     if imap::renumbered(validity, &mailbox) {
-        return Err(async_imap::error::Error::No(format!(
+        return Err(Failure::Refused(format!(
             "the server renumbered the messages in {folder}, so nothing was changed. \
              Dismiss this and do it again."
         )));
@@ -262,10 +258,7 @@ async fn select_unchanged(
     Ok(())
 }
 
-async fn find_message(
-    conn: &mut Conn,
-    message_id: &str,
-) -> Result<Vec<u32>, async_imap::error::Error> {
+async fn find_message(conn: &mut Conn, message_id: &str) -> Result<Vec<u32>, Failure> {
     if message_id
         .chars()
         .any(|c| c.is_control() || c == '"' || c == '\\')
@@ -284,7 +277,7 @@ async fn remove_drafts(
     drafts: &str,
     message_ids: &[String],
     trash: Option<String>,
-) -> Result<(), async_imap::error::Error> {
+) -> Result<(), Failure> {
     if message_ids.is_empty() {
         return Ok(());
     }
@@ -298,23 +291,14 @@ async fn remove_drafts(
             // Gmail may archive expunged messages instead of deleting them.
             Some(trash) if conn.is_gmail => imap::move_uids(conn, &uids, trash).await,
             _ => imap::delete_uids(conn, &uids).await,
-        }
-        .map_err(to_imap_error)?;
+        }?;
     }
     Ok(())
 }
 
-fn to_imap_error(e: anyhow::Error) -> async_imap::error::Error {
-    match e.downcast::<async_imap::error::Error>() {
-        Ok(e) => e,
-        Err(other) => async_imap::error::Error::No(other.to_string()),
-    }
-}
-
-pub async fn run_pending(state: &AppState, account: &Account, conn: &mut Conn) -> Result<bool> {
+pub async fn run_pending(state: &AppState, account: &Account, conn: &mut Conn) -> Result<()> {
     let mut pending = state.with_db(|c| store::pending_ops(c, account.id))?;
     pending.retain(|op| op.due <= db::now());
-    let ran = !pending.is_empty();
     for PendingOp {
         id,
         payload,
@@ -326,34 +310,32 @@ pub async fn run_pending(state: &AppState, account: &Account, conn: &mut Conn) -
             state.with_db(|c| store::finish_op(c, id))?;
             continue;
         };
-        match apply(state, account, conn, &op).await {
-            Ok(()) => state.with_db(|c| store::finish_op(c, id))?,
-            Err(async_imap::error::Error::No(why)) | Err(async_imap::error::Error::Bad(why)) => {
-                log::warn!("server refused a queued change: {why}");
-                state.with_db(|c| match op {
-                    // The next sync shows the flags the server has.
-                    Op::Flag { .. } => store::finish_op(c, id),
-                    _ => store::fail_op(c, id, &imap::refusal(&why), true),
-                })?;
-                state.emit(Event::MailChanged {
-                    account_id: account.id,
-                });
-                state.emit(Event::StuckChanged);
-            }
-            Err(e) => {
-                let stuck = attempts + 1 >= MAX_ATTEMPTS;
-                state.with_db(|c| store::fail_op(c, id, &e.to_string(), stuck))?;
-                if stuck {
-                    state.emit(Event::MailChanged {
-                        account_id: account.id,
-                    });
-                    state.emit(Event::StuckChanged);
-                }
-                return Err(e.into());
-            }
+        let Err(failure) = apply(state, account, conn, &op).await else {
+            state.with_db(|c| store::finish_op(c, id))?;
+            continue;
+        };
+        log::warn!("a queued change failed: {failure}");
+        let refused = matches!(failure, Failure::Refused(_));
+        let stuck = refused || attempts + 1 >= MAX_ATTEMPTS;
+        state.with_db(|c| match op {
+            // The next sync shows the flags the server has.
+            Op::Flag { .. } if refused => store::finish_op(c, id),
+            _ => store::fail_op(c, id, &failure.to_string(), stuck),
+        })?;
+        if stuck {
+            state.emit(Event::MailChanged {
+                account_id: account.id,
+            });
+            state.emit(Event::StuckChanged);
+        }
+        match failure {
+            Failure::Refused(_) => {}
+            // Later changes may build on this one.
+            Failure::Temporary(_) => break,
+            Failure::Lost(e) => return Err(e.into()),
         }
     }
-    Ok(ran)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -436,6 +418,31 @@ mod tests {
             .until("the move", || client.subjects("archive") == ["kept"])
             .await;
         assert!(stuck_now(&client).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_busy_server_is_asked_again() {
+        let server = FakeServer::start().await;
+        server.deliver("moved");
+        let client = Client::new(&server);
+        client.sync().await;
+
+        server.contents().refuse = Some("UID MOVE");
+        server.contents().busy = true;
+        let id = client.list("inbox")[0].id;
+        crate::actions::move_messages(&client.state, &[id], "archive").unwrap();
+        client
+            .until("the refusal", || server.contents().count("UID MOVE") == 1)
+            .await;
+        client.until_idle().await;
+        assert!(client.subjects("inbox").is_empty());
+        assert!(stuck_now(&client).is_empty());
+
+        server.contents().refuse = None;
+        client.state.poke(client.account.id);
+        client
+            .until("the move", || client.subjects("archive") == ["moved"])
+            .await;
     }
 
     #[tokio::test]

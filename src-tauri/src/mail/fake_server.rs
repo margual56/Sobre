@@ -93,6 +93,8 @@ pub struct Contents {
     pub log: Vec<String>,
     /// Commands starting with this get a NO.
     pub refuse: Option<&'static str>,
+    /// The refusals are temporary.
+    pub busy: bool,
     /// Commands starting with this close the connection.
     pub hang_up_on: Option<&'static str>,
     /// Accepts connections and commands but never answers.
@@ -194,11 +196,11 @@ async fn serve(tcp: TcpStream, contents: Arc<Mutex<Contents>>, mut arrivals: wat
         let Some((tag, command)) = line.trim_end().split_once(' ') else {
             return;
         };
-        let (refused, hung_up, silent) = {
+        let (refused, busy, hung_up, silent) = {
             let mut c = contents.lock().unwrap();
             c.log.push(command.to_string());
             let matches = |prefix: Option<&str>| prefix.is_some_and(|p| command.starts_with(p));
-            (matches(c.refuse), matches(c.hang_up_on), c.silent)
+            (matches(c.refuse), c.busy, matches(c.hang_up_on), c.silent)
         };
         if silent {
             continue;
@@ -256,7 +258,10 @@ async fn serve(tcp: TcpStream, contents: Arc<Mutex<Contents>>, mut arrivals: wat
             }
         }
         let answer = if refused {
-            format!("{tag} NO refused by the test\r\n")
+            format!(
+                "{tag} NO {}refused by the test\r\n",
+                if busy { "[INUSE] " } else { "" }
+            )
         } else {
             let mut c = contents.lock().unwrap();
             let (data, result) = match run(&mut c, &mut selected, command, literal) {
