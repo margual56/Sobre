@@ -202,6 +202,7 @@ async fn add_account_inner(
             "password".into()
         },
         oauth_provider: oauth_provider.clone(),
+        signature: String::new(),
     };
 
     let (secret, login) = match (&oauth_provider, password) {
@@ -257,6 +258,11 @@ async fn add_account_inner(
 #[tauri::command]
 pub fn list_accounts(state: Shared) -> Cmd<Vec<Account>> {
     fail(state.with_db(store::accounts))
+}
+
+#[tauri::command]
+pub fn set_signature(state: Shared, id: i64, signature: String) -> Cmd<()> {
+    fail(state.with_db(|c| store::set_signature(c, id, signature.trim_end())))
 }
 
 #[tauri::command]

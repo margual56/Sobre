@@ -254,6 +254,7 @@ pub fn seed(conn: &Connection) -> Result<()> {
         username: DEMO_EMAIL.into(),
         auth_kind: "password".into(),
         oauth_provider: None,
+        signature: String::new(),
     };
     let account_id = store::insert_account(conn, &account)?;
     let folders = [

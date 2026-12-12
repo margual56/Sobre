@@ -200,6 +200,7 @@ mod tests {
             username: "me@example.org".into(),
             auth_kind: "password".into(),
             oauth_provider: None,
+            signature: String::new(),
         }
     }
 

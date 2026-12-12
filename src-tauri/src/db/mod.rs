@@ -41,6 +41,7 @@ pub fn open(data_dir: &Path, key: &DbKey) -> Result<Connection> {
     // Temporary tables and sort spills must never reach the disk in the clear.
     conn.pragma_update(None, "temp_store", "MEMORY")?;
     conn.execute_batch(SCHEMA).context("creating the schema")?;
+    add_column(&conn, "accounts", "signature", "TEXT NOT NULL DEFAULT ''")?;
     conn.execute_batch(
         "UPDATE messages SET auth_verdict = NULL, auth_detail = NULL
            WHERE auth_verdict IS NOT NULL
@@ -49,6 +50,21 @@ pub fn open(data_dir: &Path, key: &DbKey) -> Result<Connection> {
            WHERE auth_verdict = 'failed' AND auth_detail LIKE '%requires its mail to be signed%';",
     )?;
     Ok(conn)
+}
+
+/// Add a column that databases from older versions do not have yet.
+fn add_column(conn: &Connection, table: &str, name: &str, definition: &str) -> Result<()> {
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+        [table, name],
+        |r| r.get(0),
+    )?;
+    if !exists {
+        conn.execute_batch(&format!(
+            "ALTER TABLE {table} ADD COLUMN {name} {definition}"
+        ))?;
+    }
+    Ok(())
 }
 
 pub fn rekey(conn: &Connection, new_key: &DbKey) -> Result<()> {
@@ -116,6 +132,21 @@ mod tests {
             get_setting(&conn, "marker").unwrap().as_deref(),
             Some(marker)
         );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn older_databases_get_new_columns() {
+        let dir = temp_dir("upgrade");
+        let key: DbKey = Zeroizing::new(key::random_bytes::<32>());
+        open(&dir, &key)
+            .unwrap()
+            .execute_batch("ALTER TABLE accounts DROP COLUMN signature")
+            .unwrap();
+        for _ in 0..2 {
+            let conn = open(&dir, &key).unwrap();
+            conn.prepare("SELECT signature FROM accounts").unwrap();
+        }
         std::fs::remove_dir_all(dir).ok();
     }
 

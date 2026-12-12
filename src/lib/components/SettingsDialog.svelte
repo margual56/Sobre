@@ -1,6 +1,6 @@
 <script lang="ts">
   import { getVersion } from "@tauri-apps/api/app";
-  import { ChartColumn, HardDriveDownload, Trash2, X } from "@lucide/svelte";
+  import { ChartColumn, HardDriveDownload, Signature, Trash2, X } from "@lucide/svelte";
   import { api, type InstallStatus, type Settings } from "$lib/api";
   import { app, applyTheme, ask, attempt, loadEverything, refreshStatus, toast } from "$lib/app.svelte";
 
@@ -40,6 +40,22 @@
   }
 
   const save = () => attempt(() => api.setSettings($state.snapshot(settings!)));
+
+  // The account whose signature is being edited.
+  let signing = $state<number | null>(null);
+  let signature = $state("");
+  function editSignature(id: number, current: string) {
+    signing = signing === id ? null : id;
+    signature = current;
+  }
+  async function saveSignature(id: number) {
+    const saved = await attempt(async () => {
+      await api.setSignature(id, signature);
+      app.accounts = await api.accounts();
+      return true;
+    });
+    if (saved) signing = null;
+  }
 
   async function removeAccount(id: number, email: string) {
     if (!(await ask(`Remove ${email} from this computer? Mail stays on the server.`, "Remove"))) return;
@@ -81,8 +97,19 @@
     {#each app.accounts as a}
       <div class="item">
         <span class="selectable">{a.email} <span class="muted">· {a.auth_kind === "oauth" ? "browser sign-in" : "password"}{#if app.sync[a.id]} · {app.sync[a.id].state}{/if}</span></span>
-        <button class="btn small danger" onclick={() => removeAccount(a.id, a.email)}><Trash2 size={14} />Remove</button>
+        <span class="buttons">
+          <button class="btn small" onclick={() => editSignature(a.id, a.signature)}><Signature size={14} />Signature</button>
+          <button class="btn small danger" onclick={() => removeAccount(a.id, a.email)}><Trash2 size={14} />Remove</button>
+        </span>
       </div>
+      {#if signing === a.id}
+        <div class="signature">
+          <!-- svelte-ignore a11y_autofocus -->
+          <textarea bind:value={signature} rows="4" autofocus placeholder="Added to the end of mail you write from this account"></textarea>
+          <button class="btn small primary" onclick={() => saveSignature(a.id)}>Save</button>
+          <button class="btn small" onclick={() => (signing = null)}>Cancel</button>
+        </div>
+      {/if}
       {#if app.sync[a.id]?.state === "error"}<p class="error selectable">{app.sync[a.id].detail}</p>{/if}
     {/each}
     <button class="btn small" onclick={() => (app.dialog = "account")}>Add account…</button>
@@ -181,6 +208,9 @@
   .x:hover { background: var(--hover); }
   .item { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 6px 0; border-bottom: 1px solid var(--line); margin-bottom: 8px; }
   .item span { min-width: 0; overflow-wrap: anywhere; }
+  .item .buttons { display: flex; gap: 6px; flex: none; }
+  .signature { margin-bottom: 12px; }
+  .signature textarea { width: 100%; resize: vertical; margin-bottom: 6px; }
   .check { display: flex; gap: 8px; align-items: center; padding: 4px 0; }
   p { margin: 8px 0; }
 </style>

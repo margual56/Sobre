@@ -211,6 +211,7 @@ pub fn run() {
             commands::add_account,
             commands::list_accounts,
             commands::remove_account,
+            commands::set_signature,
             commands::get_oauth_client,
             commands::set_oauth_client,
             commands::list_folders,

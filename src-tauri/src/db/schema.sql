@@ -16,6 +16,7 @@ CREATE TABLE IF NOT EXISTS accounts (
     auth_kind      TEXT NOT NULL,            -- 'password' | 'oauth'
     oauth_provider TEXT,                     -- 'google' | 'microsoft'
     secret         TEXT,                     -- only used in passphrase mode
+    signature      TEXT NOT NULL DEFAULT '',
     created_at     INTEGER NOT NULL
 );
 

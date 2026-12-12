@@ -18,10 +18,12 @@ pub struct Account {
     pub username: String,
     pub auth_kind: String,
     pub oauth_provider: Option<String>,
+    #[serde(default)]
+    pub signature: String,
 }
 
 const ACCOUNT_COLS: &str = "id, email, display_name, imap_host, imap_port, smtp_host, smtp_port, \
-                            smtp_starttls, username, auth_kind, oauth_provider";
+                            smtp_starttls, username, auth_kind, oauth_provider, signature";
 
 fn account_row(r: &Row) -> rusqlite::Result<Account> {
     Ok(Account {
@@ -36,6 +38,7 @@ fn account_row(r: &Row) -> rusqlite::Result<Account> {
         username: r.get(8)?,
         auth_kind: r.get(9)?,
         oauth_provider: r.get(10)?,
+        signature: r.get(11)?,
     })
 }
 
@@ -77,6 +80,14 @@ pub fn insert_account(conn: &Connection, a: &Account) -> Result<i64> {
         ],
     )?;
     Ok(conn.last_insert_rowid())
+}
+
+pub fn set_signature(conn: &Connection, account_id: i64, signature: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE accounts SET signature = ?2 WHERE id = ?1",
+        params![account_id, signature],
+    )?;
+    Ok(())
 }
 
 pub fn delete_account(conn: &Connection, id: i64) -> Result<()> {
@@ -590,6 +601,7 @@ mod tests {
             username: "me@example.org".into(),
             auth_kind: "password".into(),
             oauth_provider: None,
+            signature: String::new(),
         }
     }
 
@@ -597,6 +609,8 @@ mod tests {
     fn messages_round_trip_search_and_cascade() {
         let (conn, dir) = test_db();
         let acc = insert_account(&conn, &sample_account()).unwrap();
+        set_signature(&conn, acc, "Marcos").unwrap();
+        assert_eq!(account(&conn, acc).unwrap().unwrap().signature, "Marcos");
         sync_folders(
             &conn,
             acc,

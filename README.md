@@ -51,6 +51,7 @@ Just curious? You can [try it without signing in](#try-it-without-signing-in).
 - **Sender check on every message:** verified, unverified or failed, with the
   reasons a click away.
 - **Spam and blocking:** report spam, or block an address or a whole domain.
+- **A signature per account**, swapped when you change the sender.
 - **One-click unsubscribe** when a newsletter offers it.
 - **Runs in the background** with a tray icon and new-mail notifications.
 - **Light and dark themes.**

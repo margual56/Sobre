@@ -1,7 +1,7 @@
 <script lang="ts">
   import { ExternalLink, Paperclip, Send, X } from "@lucide/svelte";
   import { api } from "$lib/api";
-  import { app, ask, type ComposeInit } from "$lib/app.svelte";
+  import { app, ask, signatureBlock, type ComposeInit } from "$lib/app.svelte";
   import { untrack } from "svelte";
   import { errorText } from "$lib/format";
   import RecipientInput from "./RecipientInput.svelte";
@@ -29,11 +29,22 @@
 
   $effect(() => {
     // Replies start typing above the quote; new mail starts at the recipient.
-    if (init.to && bodyBox) {
+    if (!bodyBox) return;
+    bodyBox.setSelectionRange(0, 0);
+    if (init.to) {
       bodyBox.focus();
-      bodyBox.setSelectionRange(0, 0);
     }
   });
+
+  // Changing the sender swaps the signature, unless it was edited.
+  let signature = signatureBlock(untrack(() => accountId));
+  function senderChanged() {
+    const next = signatureBlock(accountId);
+    if (!signature) body += next;
+    else if (body.includes(signature)) body = body.replace(signature, () => next);
+    else return;
+    signature = next;
+  }
 
   const dirty = () => body.trim() !== init.body.trim() || to.join() !== list(init.to).join() || subject !== init.subject || files.length > 0;
 
@@ -109,7 +120,7 @@
     {/if}
     <div class="line">
       <span>From</span>
-      <select bind:value={accountId}>
+      <select bind:value={accountId} onchange={senderChanged}>
         {#each app.accounts as a}<option value={a.id}>{a.display_name ? `${a.display_name} <${a.email}>` : a.email}</option>{/each}
       </select>
     </div>

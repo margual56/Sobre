@@ -28,6 +28,7 @@ export interface Account {
   imap_host: string;
   auth_kind: string;
   oauth_provider: string | null;
+  signature: string;
 }
 
 export interface Folder {
@@ -191,6 +192,7 @@ export const api = {
     password: string | null;
   }) => invoke<Account>("add_account", { account }),
   accounts: () => invoke<Account[]>("list_accounts"),
+  setSignature: (id: number, signature: string) => invoke<void>("set_signature", { id, signature }),
   removeAccount: (id: number) => invoke<void>("remove_account", { id }),
   getOAuthClient: (provider: string) => invoke<OAuthClient>("get_oauth_client", { provider }),
   setOAuthClient: (client: OAuthClient) => invoke<void>("set_oauth_client", { client }),
