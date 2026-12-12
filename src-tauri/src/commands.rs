@@ -599,9 +599,7 @@ pub fn sync_now(state: Shared) -> Cmd<()> {
 #[tauri::command]
 pub fn load_older(state: Shared, folder_id: i64) -> Cmd<()> {
     let folder = fail(state.with_db(|c| store::folder(c, folder_id)))?.ok_or("folder not found")?;
-    if let Some(tx) = state.syncers.lock().unwrap().get(&folder.account_id) {
-        tx.send(SyncCmd::LoadOlder(folder_id)).ok();
-    }
+    state.tell(folder.account_id, SyncCmd::LoadOlder(folder_id));
     Ok(())
 }
 
@@ -620,6 +618,10 @@ pub fn open_link(app: AppHandle, url: String) -> Cmd<()> {
 async fn attachment_bytes(state: &Arc<AppState>, id: i64, index: u32) -> Result<(String, Vec<u8>)> {
     let opened = readable_body(state, id).await?;
     let msg = parse::parse(&opened.raw).ok_or_else(|| anyhow!("message cannot be parsed"))?;
+    attachment(&msg, index)
+}
+
+fn attachment(msg: &mail_parser::Message, index: u32) -> Result<(String, Vec<u8>)> {
     let part = msg
         .attachment(index)
         .ok_or_else(|| anyhow!("no such attachment"))?;
@@ -872,12 +874,9 @@ pub fn pgp_retry(state: Shared, id: i64) {
 
 /// Save a draft over its previous version. Returns the id of this version.
 #[tauri::command]
-pub async fn save_draft(
-    state: Shared<'_>,
-    draft: smtp::Draft,
-    replaces: Option<String>,
-) -> Cmd<String> {
+pub async fn save_draft(state: Shared<'_>, draft: smtp::Draft) -> Cmd<String> {
     let account_id = draft.account_id;
+    let replaces = draft.draft_id.clone();
     let account =
         fail(state.with_db(|c| store::account(c, account_id)))?.ok_or("pick an account first")?;
     let id = fail(
@@ -898,7 +897,7 @@ pub async fn save_draft(
         }
         .await,
     )?;
-    state.poke(account_id);
+    state.tell(account_id, SyncCmd::Flush);
     state.emit(crate::state::Event::MailChanged { account_id });
     Ok(id)
 }
@@ -922,12 +921,10 @@ pub async fn open_draft(state: Shared<'_>, id: i64) -> Cmd<drafts::Saved> {
             if let Some(error) = opened.info.as_ref().and_then(|i| i.error.clone()) {
                 bail!(error);
             }
-            let attached = parse::parse(&opened.raw)
-                .map(|m| parse::attachments(&m))
-                .unwrap_or_default();
+            let msg = parse::parse(&opened.raw).ok_or_else(|| anyhow!("unreadable draft"))?;
             let mut files = Vec::new();
-            for a in attached {
-                let (name, data) = attachment_bytes(&state, id, a.index).await?;
+            for a in parse::attachments(&msg) {
+                let (name, data) = attachment(&msg, a.index)?;
                 let path = write_private(&state, &name, &data)?;
                 files.push(path.to_string_lossy().into_owned());
             }

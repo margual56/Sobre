@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use super::imap::{self, Conn};
 use crate::{
     db::store::{self, Account},
-    state::AppState,
+    state::{AppState, SyncCmd},
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -44,7 +44,13 @@ pub enum Op {
 
 pub fn enqueue(state: &AppState, account_id: i64, op: &Op) -> Result<()> {
     state.with_db(|conn| store::push_op(conn, account_id, &serde_json::to_string(op)?))?;
-    state.poke(account_id);
+    state.tell(
+        account_id,
+        match op {
+            Op::SaveDraft { .. } | Op::DiscardDraft { .. } => SyncCmd::Flush,
+            _ => SyncCmd::Poke,
+        },
+    );
     Ok(())
 }
 
@@ -132,23 +138,17 @@ async fn apply(
                 .map_err(|e| async_imap::error::Error::No(e.to_string()))?;
             // A retry after a lost connection must not upload it twice.
             conn.session.select(&target).await?;
-            if find_message(conn, message_id).await?.is_empty() {
+            let mut uid = find_message(conn, message_id).await?.first().copied();
+            if uid.is_none() {
                 conn.session
                     .append(&target, Some("(\\Draft \\Seen)"), None, bytes)
                     .await?;
+                conn.session.select(&target).await?;
+                uid = find_message(conn, message_id).await?.first().copied();
             }
-            // The next sync downloads the uploaded copy.
             state
-                .with_db(|c| {
-                    let rows =
-                        store::find_by_message_id(c, account.id, Some("drafts"), message_id)?;
-                    let local: Vec<i64> = rows
-                        .into_iter()
-                        .filter(|(_, uid)| *uid >= store::LOCAL_UID)
-                        .map(|(id, _)| id)
-                        .collect();
-                    store::delete_messages(c, &local)
-                })
+                .with_db(|c| store::draft_uploaded(c, account.id, message_id, uid))
+                .map_err(|e| log::warn!("updating the uploaded draft: {e:#}"))
                 .ok();
             remove_drafts(conn, &target, replaces, role_folder("trash").ok()).await?;
         }

@@ -8,7 +8,10 @@ use super::{
     parse, smtp,
 };
 use crate::{
-    db::store::{self, Account, NewMessage},
+    db::{
+        store::{self, Account, NewMessage},
+        threads,
+    },
     state::{AppState, Event},
 };
 
@@ -36,18 +39,9 @@ pub struct Saved {
 /// on the server: itself, and older versions that were still to be removed.
 fn forget(conn: &Connection, account_id: i64, draft_id: &str) -> Result<Vec<String>> {
     let mut on_server = vec![draft_id.to_string()];
-    for (op_id, payload, _) in store::pending_ops(conn, account_id)? {
-        if let Ok(Op::SaveDraft {
-            message_id,
-            replaces,
-            ..
-        }) = serde_json::from_str(&payload)
-        {
-            if message_id == draft_id {
-                on_server.extend(replaces);
-                store::finish_op(conn, op_id)?;
-            }
-        }
+    if let Some((op_id, replaces)) = store::queued_draft(conn, account_id, draft_id)? {
+        on_server.extend(replaces);
+        store::finish_op(conn, op_id)?;
     }
     let rows: Vec<i64> = store::find_by_message_id(conn, account_id, Some("drafts"), draft_id)?
         .into_iter()
@@ -144,9 +138,9 @@ pub fn load(conn: &Connection, account_id: i64, raw: &[u8], files: Vec<String>) 
     let envelope = parse::envelope(&msg);
     let body = parse::any_text(&msg).replace("\r\n", "\n");
     let reply_to_id = match &envelope.in_reply_to {
-        Some(id) => {
-            let id = id.trim_matches(|c| c == '<' || c == '>');
-            store::find_by_message_id(conn, account_id, None, id)?
+        Some(header) => {
+            let answered = threads::ids(header).next().unwrap_or_default();
+            store::find_by_message_id(conn, account_id, None, answered)?
                 .first()
                 .map(|(id, _)| *id)
         }
@@ -247,6 +241,18 @@ mod tests {
         assert_eq!((back.subject, back.body), (draft.subject, draft.body));
         assert!(back.markdown && back.reply_to_id.is_some());
         assert_eq!(back.draft_id, Some(second.clone()));
+
+        // Uploaded before the first sync of the folder, it is downloaded again;
+        // later on it only takes over its new UID.
+        let uid = || listed().first().map(|r| r.uid);
+        conn.execute_batch("SAVEPOINT s").unwrap();
+        store::draft_uploaded(&conn, account.id, &second, Some(77)).unwrap();
+        assert_eq!(uid(), None);
+        conn.execute_batch("ROLLBACK TO s").unwrap();
+        store::set_uidvalidity(&conn, rows[0].folder_id, 1).unwrap();
+        store::draft_uploaded(&conn, account.id, &second, Some(77)).unwrap();
+        assert_eq!(uid(), Some(77));
+        conn.execute_batch("ROLLBACK TO s; RELEASE s").unwrap();
 
         // A renumbered folder loses its downloads but not the unsent draft.
         store::clear_downloaded(&conn, rows[0].folder_id).unwrap();

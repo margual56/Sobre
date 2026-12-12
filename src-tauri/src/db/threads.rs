@@ -7,7 +7,7 @@ use super::key;
 const MAX_REFERENCES: usize = 50;
 
 /// Message-IDs in a header value, without the angle brackets.
-fn ids(text: &str) -> impl Iterator<Item = &str> {
+pub fn ids(text: &str) -> impl Iterator<Item = &str> {
     text.split(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | ','))
         .filter(|id| id.contains('@'))
 }

@@ -47,6 +47,8 @@ pub enum Event {
 
 pub enum SyncCmd {
     Poke,
+    /// Send queued changes without syncing any folder.
+    Flush,
     LoadOlder(i64),
     Stop,
 }
@@ -294,10 +296,14 @@ impl AppState {
         guard.clone()
     }
 
-    pub fn poke(&self, account_id: i64) {
+    pub fn tell(&self, account_id: i64, cmd: SyncCmd) {
         if let Some(tx) = self.syncers.lock().unwrap().get(&account_id) {
-            tx.send(SyncCmd::Poke).ok();
+            tx.send(cmd).ok();
         }
+    }
+
+    pub fn poke(&self, account_id: i64) {
+        self.tell(account_id, SyncCmd::Poke);
     }
 
     pub fn remove_temp_files(&self) {

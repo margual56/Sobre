@@ -171,14 +171,16 @@ async fn session(
                 }
             }
             Wake::NewData => {
-                if ops::run_pending(state, account, &mut conn).await? {
-                    full_pass(state, account, &mut conn, true).await?;
-                } else if let Some(inbox) =
+                ops::run_pending(state, account, &mut conn).await?;
+                if let Some(inbox) =
                     state.with_db(|c| store::folder_by_role(c, account.id, "inbox"))?
                 {
                     sync_folder(state, account, &mut conn, &inbox, true).await?;
                     backfill_bodies(state, account, &mut conn, &inbox, 50).await?;
                 }
+            }
+            Wake::Cmd(SyncCmd::Flush) => {
+                ops::run_pending(state, account, &mut conn).await?;
             }
             Wake::Timeout | Wake::Cmd(SyncCmd::Poke) => {
                 ops::run_pending(state, account, &mut conn).await?;

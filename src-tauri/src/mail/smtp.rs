@@ -42,7 +42,7 @@ pub struct Draft {
     /// The message being answered, to flag it afterwards.
     #[serde(default)]
     pub reply_to_id: Option<i64>,
-    /// The saved draft this message started as, to remove it once sent.
+    /// The saved version this replaces, removed once it is saved again or sent.
     #[serde(default)]
     pub draft_id: Option<String>,
     #[serde(default)]

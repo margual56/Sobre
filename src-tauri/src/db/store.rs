@@ -7,7 +7,7 @@ use crate::mail::parse::{Contact, Envelope};
 
 /// Messages that exist only here, such as a draft waiting to be uploaded, are
 /// numbered from this value so that they never collide with the server's UIDs.
-pub const LOCAL_UID: u32 = 0xF000_0000;
+const LOCAL_UID: u32 = 0xF000_0000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Account {
@@ -221,6 +221,31 @@ pub fn find_by_message_id(
         })?
         .collect::<rusqlite::Result<_>>()?;
     Ok(rows)
+}
+
+/// Give a local draft the UID it got on the server. Without one, or before the
+/// folder's first sync, drop it and let the sync download it.
+pub fn draft_uploaded(
+    conn: &Connection,
+    account_id: i64,
+    message_id: &str,
+    uid: Option<u32>,
+) -> Result<()> {
+    for (id, local_uid) in find_by_message_id(conn, account_id, Some("drafts"), message_id)? {
+        if local_uid < LOCAL_UID {
+            continue;
+        }
+        let renumbered = conn.execute(
+            "UPDATE OR IGNORE messages SET uid = ?2 WHERE id = ?1 AND ?2 IS NOT NULL
+               AND EXISTS (SELECT 1 FROM folders f WHERE f.id = folder_id
+                           AND f.uidvalidity IS NOT NULL)",
+            params![id, uid],
+        )?;
+        if renumbered == 0 {
+            delete_messages(conn, &[id])?;
+        }
+    }
+    Ok(())
 }
 
 pub fn set_uidvalidity(conn: &Connection, folder_id: i64, value: i64) -> Result<()> {
@@ -662,6 +687,26 @@ pub fn pending_ops(conn: &Connection, account_id: i64) -> Result<Vec<(i64, Strin
         .query_map([account_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<rusqlite::Result<_>>()?;
     Ok(rows)
+}
+
+/// The queued upload of a draft, with the older versions it replaces.
+pub fn queued_draft(
+    conn: &Connection,
+    account_id: i64,
+    message_id: &str,
+) -> Result<Option<(i64, Vec<String>)>> {
+    let found: Option<(i64, String)> = conn
+        .query_row(
+            "SELECT id, json_extract(payload, '$.replaces') FROM pending_ops
+             WHERE account_id = ?1 AND json_extract(payload, '$.op') = 'save_draft'
+               AND json_extract(payload, '$.message_id') = ?2",
+            params![account_id, message_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    found
+        .map(|(id, replaces)| Ok((id, serde_json::from_str(&replaces)?)))
+        .transpose()
 }
 
 pub fn finish_op(conn: &Connection, id: i64) -> Result<()> {

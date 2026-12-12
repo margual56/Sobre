@@ -3,7 +3,7 @@
   import { api, type Draft, type PgpStatus } from "$lib/api";
   import { app, ask, attempt, signatureBlock, toast, type ComposeInit } from "$lib/app.svelte";
   import { untrack } from "svelte";
-  import { errorText } from "$lib/format";
+  import { errorText, shortDate } from "$lib/format";
   import RecipientInput from "./RecipientInput.svelte";
 
   // `standalone` is the compose window: it fills the window and closes it when done.
@@ -69,7 +69,7 @@
     references: init.references,
     attachments: $state.snapshot(files),
     reply_to_id: init.replyToId,
-    draft_id: draftId,
+    draft_id: stored?.id ?? null,
     sign,
     encrypt,
   });
@@ -78,8 +78,7 @@
   const AUTOSAVE_MS = 20_000;
   // Every save uploads the attachments again.
   const AUTOSAVE_FILES_MS = 120_000;
-  let draftId = init.draftId ?? null;
-  let draftAccount = untrack(() => accountId);
+  let stored = init.draftId ? { id: init.draftId, account: untrack(() => accountId) } : null;
   let saved = init.unsaved ? "" : untrack(content);
   let lastSave = Date.now();
   let saving: Promise<void> = Promise.resolve();
@@ -88,9 +87,9 @@
 
   /** A draft saved under another sender is in the wrong mailbox; remove it there. */
   async function dropForeignDraft() {
-    if (draftId === null || draftAccount === accountId) return;
-    await api.discardDraft(draftAccount, draftId);
-    draftId = null;
+    if (!stored || stored.account === accountId) return;
+    await api.discardDraft(stored.account, stored.id);
+    stored = null;
   }
 
   /** Save to the drafts folder if anything changed. Saves run one at a time. */
@@ -100,11 +99,10 @@
       if (done || now === saved) return;
       await dropForeignDraft();
       const draft = message();
-      draftId = await api.saveDraft(draft, draftId);
-      draftAccount = draft.account_id;
+      stored = { id: await api.saveDraft(draft), account: draft.account_id };
       saved = now;
       lastSave = Date.now();
-      savedAt = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+      savedAt = shortDate(lastSave / 1000);
     });
     saving = next.catch(() => {});
     return next;
@@ -125,21 +123,21 @@
 
   async function close() {
     if (sending) return;
-    const before = draftId;
+    const before = stored;
     try {
       await save();
     } catch (e) {
       if (!(await ask(`The draft could not be saved: ${errorText(e)} Close anyway and lose it?`, "Close"))) return;
     }
-    if (draftId !== before) toast("Saved in Drafts.");
+    if (stored !== before) toast("Saved in Drafts.");
     finish();
   }
 
   async function discard() {
     if (sending) return;
-    if ((content() !== saved || draftId) && !(await ask("Discard this message?", "Discard"))) return;
+    if ((content() !== saved || stored) && !(await ask("Discard this message?", "Discard"))) return;
     await saving;
-    if (draftId) await attempt(() => api.discardDraft(draftAccount, draftId!));
+    if (stored) await attempt(() => api.discardDraft(stored!.account, stored!.id));
     finish();
   }
 
@@ -147,7 +145,7 @@
   async function popOut() {
     try {
       await save().catch(() => {});
-      await api.openComposeWindow({ ...init, draftId, unsaved: content() !== saved, accountId, to: to.join(", "), cc: cc.join(", "), bcc: bcc.join(", "), subject, body, markdown, sign, encrypt, files: $state.snapshot(files) });
+      await api.openComposeWindow({ ...init, draftId: stored?.id, unsaved: content() !== saved, accountId, to: to.join(", "), cc: cc.join(", "), bcc: bcc.join(", "), subject, body, markdown, sign, encrypt, files: $state.snapshot(files) });
       finish();
     } catch (e) {
       error = errorText(e);
