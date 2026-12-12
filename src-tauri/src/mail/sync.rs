@@ -1,5 +1,6 @@
 use std::{
     collections::HashSet,
+    convert::Infallible,
     sync::{atomic::Ordering, Arc},
     time::Duration,
 };
@@ -8,7 +9,10 @@ use anyhow::{anyhow, bail, Result};
 use async_imap::extensions::idle::IdleResponse;
 use futures::TryStreamExt;
 use serde::Serialize;
-use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
+use tokio::sync::{
+    mpsc::{unbounded_channel, UnboundedReceiver},
+    watch,
+};
 
 use super::{
     imap::{self, Conn, Failure},
@@ -21,7 +25,7 @@ use crate::{
         store::{self, Account, Folder, NewMessage},
     },
     memory, pgp,
-    state::{AppState, Event, SyncCmd, Trouble},
+    state::{AppState, Event, SyncCmd, Syncer, Trouble},
     trust::{self, blocklist},
 };
 
@@ -36,12 +40,14 @@ pub fn start(state: &Arc<AppState>, account_id: i64) {
     if state.is_demo() {
         return;
     }
-    let (tx, rx) = unbounded_channel();
-    if let Some(old) = state.syncers.lock().unwrap().insert(account_id, tx) {
-        old.send(SyncCmd::Stop).ok();
-    }
-    let state = state.clone();
-    tokio::spawn(async move { run_account(state, account_id, rx).await });
+    let (commands, rx) = unbounded_channel();
+    let (reconnect, reconnects) = watch::channel(());
+    let syncer = Syncer {
+        commands,
+        reconnect,
+    };
+    state.syncers.lock().unwrap().insert(account_id, syncer);
+    tokio::spawn(run_account(state.clone(), account_id, rx, reconnects));
 }
 
 pub fn start_all(state: &Arc<AppState>) {
@@ -53,9 +59,7 @@ pub fn start_all(state: &Arc<AppState>) {
 
 pub fn stop(state: &AppState, account_id: i64) {
     clear_trouble(state, account_id);
-    if let Some(tx) = state.syncers.lock().unwrap().remove(&account_id) {
-        tx.send(SyncCmd::Stop).ok();
-    }
+    state.syncers.lock().unwrap().remove(&account_id);
 }
 
 fn status(state: &AppState, account_id: i64, s: &str, detail: impl Into<String>) {
@@ -97,47 +101,58 @@ fn clear_trouble(state: &AppState, account_id: i64) {
 
 const FIRST_RETRY: u64 = 15;
 
-async fn run_account(state: Arc<AppState>, account_id: i64, mut rx: UnboundedReceiver<SyncCmd>) {
-    let mut backoff = FIRST_RETRY;
-    let mut ever_synced = false;
-    let mut failed_before = false;
+#[derive(Default)]
+struct History {
+    ever_synced: bool,
+    failed_before: bool,
+}
+
+async fn run_account(
+    state: Arc<AppState>,
+    account_id: i64,
+    mut rx: UnboundedReceiver<SyncCmd>,
+    mut reconnects: watch::Receiver<()>,
+) {
+    let mut history = History::default();
     loop {
-        let Ok(Some(account)) = state.with_db(|c| store::account(c, account_id)) else {
-            return;
-        };
-        let mut synced = false;
-        let ended = session(&state, &account, &mut rx, ever_synced, &mut synced).await;
-        if synced {
-            ever_synced = true;
-            failed_before = false;
-            backoff = FIRST_RETRY;
-        }
-        match ended {
-            Ok(End::Stopped) => return,
-            Ok(End::Reconnect) => continue,
-            Err(e) => {
-                log::warn!("sync for account {account_id} stopped: {e:#}");
-                status(&state, account_id, "error", format!("{e:#}"));
-                // One failure is common, for instance while the network comes back.
-                if failed_before {
-                    report_trouble(&state, account_id, &e);
-                }
-                failed_before = true;
-            }
-        }
         tokio::select! {
-            _ = tokio::time::sleep(Duration::from_secs(backoff)) => backoff = (backoff * 2).min(300),
-            cmd = rx.recv() => match cmd {
-                Some(SyncCmd::Stop) | None => return,
-                Some(_) => backoff = FIRST_RETRY,
-            },
+            biased;
+            asked = reconnects.changed() => {
+                if asked.is_err() {
+                    return;
+                }
+                // What was saved before the interruption has not been announced.
+                state.emit(Event::MailChanged { account_id });
+            }
+            () = stay_connected(&state, account_id, &mut rx, &mut history) => return,
         }
     }
 }
 
-enum End {
-    Stopped,
-    Reconnect,
+/// Can be dropped at any point, which is the same as losing the connection.
+async fn stay_connected(
+    state: &Arc<AppState>,
+    account_id: i64,
+    rx: &mut UnboundedReceiver<SyncCmd>,
+    history: &mut History,
+) {
+    let mut backoff = FIRST_RETRY;
+    while let Ok(Some(account)) = state.with_db(|c| store::account(c, account_id)) {
+        let Err(e) = session(state, &account, rx, history).await;
+        log::warn!("sync for account {account_id} stopped: {e:#}");
+        status(state, account_id, "error", format!("{e:#}"));
+        // One failure is common, for instance while the network comes back.
+        if history.failed_before {
+            report_trouble(state, account_id, &e);
+        } else {
+            backoff = FIRST_RETRY;
+        }
+        history.failed_before = true;
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(backoff)) => backoff = (backoff * 2).min(300),
+            Some(_) = rx.recv() => backoff = FIRST_RETRY,
+        }
+    }
 }
 
 enum Wake {
@@ -146,31 +161,21 @@ enum Wake {
     Cmd(SyncCmd),
 }
 
-/// Gives no connection back when a new one is needed.
-async fn wait(mut conn: Conn, rx: &mut UnboundedReceiver<SyncCmd>) -> Result<Option<(Conn, Wake)>> {
+async fn wait(mut conn: Conn, rx: &mut UnboundedReceiver<SyncCmd>) -> Result<(Conn, Wake)> {
     let inbox = conn.session.select("INBOX").await?;
     if conn.synced_inbox != Some(imap::size(&inbox)) {
-        return Ok(Some((conn, Wake::NewData)));
+        return Ok((conn, Wake::NewData));
     }
     if !conn.can_idle {
         let wake = tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(60)) => Wake::Timeout,
-            cmd = rx.recv() => Wake::Cmd(cmd.unwrap_or(SyncCmd::Stop)),
+            Some(cmd) = rx.recv() => Wake::Cmd(cmd),
         };
-        return Ok(Some((conn, wake)));
+        return Ok((conn, wake));
     }
-    let Conn {
-        session,
-        can_move,
-        can_idle,
-        is_gmail,
-        can_send_literals,
-        idling,
-        synced_inbox,
-    } = conn;
-    let mut idle = session.idle();
+    let mut idle = conn.session.idle();
     idle.init().await?;
-    idling.set(true);
+    conn.idling.set(true);
     let wake = {
         let (fut, _interrupt) = idle.wait_with_timeout(Duration::from_secs(9 * 60));
         tokio::pin!(fut);
@@ -179,24 +184,12 @@ async fn wait(mut conn: Conn, rx: &mut UnboundedReceiver<SyncCmd>) -> Result<Opt
                 IdleResponse::NewData(_) => Wake::NewData,
                 _ => Wake::Timeout,
             },
-            cmd = rx.recv() => Wake::Cmd(cmd.unwrap_or(SyncCmd::Stop)),
+            Some(cmd) = rx.recv() => Wake::Cmd(cmd),
         }
     };
-    if let Wake::Cmd(SyncCmd::Reconnect) = wake {
-        return Ok(None);
-    }
-    idling.set(false);
-    let session = idle.done().await?;
-    let conn = Conn {
-        session,
-        can_move,
-        can_idle,
-        is_gmail,
-        can_send_literals,
-        idling,
-        synced_inbox,
-    };
-    Ok(Some((conn, wake)))
+    conn.idling.set(false);
+    conn.session = idle.done().await?;
+    Ok((conn, wake))
 }
 
 async fn connect(state: &Arc<AppState>, account: &Account) -> Result<Conn> {
@@ -214,41 +207,32 @@ async fn session(
     state: &Arc<AppState>,
     account: &Account,
     rx: &mut UnboundedReceiver<SyncCmd>,
-    notify: bool,
-    synced: &mut bool,
-) -> Result<End> {
+    history: &mut History,
+) -> Result<Infallible> {
     status(state, account.id, "connecting", "");
     let mut conn = connect(state, account).await?;
     // The full pass below covers everything asked for while connecting.
-    while let Ok(cmd) = rx.try_recv() {
-        if let SyncCmd::Stop = cmd {
-            return Ok(End::Stopped);
-        }
-    }
+    while rx.try_recv().is_ok() {}
 
     status(state, account.id, "syncing", "");
     let folders = imap::list_folders(&mut conn).await?;
     state.with_db(|c| store::sync_folders(c, account.id, &folders))?;
     ops::run_pending(state, account, &mut conn).await?;
-    full_pass(state, account, &mut conn, notify).await?;
-    *synced = true;
+    full_pass(state, account, &mut conn, history.ever_synced).await?;
+    *history = History {
+        ever_synced: true,
+        failed_before: false,
+    };
     clear_trouble(state, account.id);
     outbox::retry_waiting(state);
 
     loop {
         status(state, account.id, "idle", "");
         memory::return_unused();
-        let Some((back, wake)) = wait(conn, rx).await? else {
-            return Ok(End::Reconnect);
-        };
-        conn = back;
+        let wake;
+        (conn, wake) = wait(conn, rx).await?;
         status(state, account.id, "syncing", "");
         match wake {
-            Wake::Cmd(SyncCmd::Stop) => {
-                conn.session.logout().await.ok();
-                return Ok(End::Stopped);
-            }
-            Wake::Cmd(SyncCmd::Reconnect) => return Ok(End::Reconnect),
             Wake::NewData => {
                 ops::run_pending(state, account, &mut conn).await?;
                 if let Some(inbox) =
@@ -443,13 +427,6 @@ async fn sync_folder(
     if let Some(v) = validity {
         state.with_db(|c| store::set_uidvalidity(c, folder.id, v))?;
     }
-    changed |= refresh_flags(state, conn, folder.id, &held).await?;
-
-    if changed {
-        state.emit(Event::MailChanged {
-            account_id: account.id,
-        });
-    }
     let first_sync = folder.uidvalidity != validity;
     if notify && !first_sync && folder.role == "inbox" {
         if let Some(newest) = arrived.first() {
@@ -461,6 +438,13 @@ async fn sync_folder(
                 count: arrived.len(),
             });
         }
+    }
+    changed |= refresh_flags(state, conn, folder.id, &held).await?;
+
+    if changed {
+        state.emit(Event::MailChanged {
+            account_id: account.id,
+        });
     }
     Ok(())
 }
@@ -834,15 +818,55 @@ mod tests {
         client
             .until("IDLE", || server.contents().count("IDLE") == 1)
             .await;
-        client
-            .state
-            .send_to_syncer(client.account.id, SyncCmd::Reconnect);
+        client.state.reconnect_all();
         client
             .until("a second IDLE", || server.contents().count("IDLE") == 2)
             .await;
         assert_eq!(server.contents().count("DONE"), 0);
         assert_eq!(server.contents().count("LOGIN"), 2);
         assert!(!client.saw(|e| matches!(e, Event::SyncStatus { state, .. } if state == "error")));
+    }
+
+    #[tokio::test]
+    async fn reconnecting_interrupts_whatever_is_going_on() {
+        let server = FakeServer::start().await;
+        let client = Client::new(&server);
+        client.sync().await;
+
+        server.contents().silent = true;
+        let before = server.contents().log.len();
+        client.state.poke(client.account.id);
+        client
+            .until("a command without answer", || {
+                server.contents().log.len() > before
+            })
+            .await;
+        server.contents().silent = false;
+        server.deliver("meanwhile");
+        client.state.reconnect_all();
+        client
+            .until("a notification", || {
+                client
+                    .saw(|e| matches!(e, Event::NewMail { subject, .. } if subject == "meanwhile"))
+            })
+            .await;
+        assert!(!client.saw(|e| matches!(e, Event::SyncStatus { state, .. } if state == "error")));
+    }
+
+    #[tokio::test]
+    async fn stopping_closes_the_connection_at_once() {
+        let server = FakeServer::start().await;
+        let client = Client::new(&server);
+        client.sync().await;
+        let state = Arc::downgrade(&client.state);
+        let held = state.strong_count();
+        stop(&client.state, client.account.id);
+        client
+            .until("the task to end", || state.strong_count() < held)
+            .await;
+        client.state.poke(client.account.id);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(server.contents().count("LOGIN"), 1);
     }
 
     #[tokio::test]
@@ -854,9 +878,7 @@ mod tests {
         let troubled = || !client.state.troubles.lock().unwrap().is_empty();
 
         server.contents().refuse = Some("LOGIN");
-        client
-            .state
-            .send_to_syncer(client.account.id, SyncCmd::Reconnect);
+        client.state.reconnect_all();
         client
             .until("the first failure", || {
                 client.saw(|e| matches!(e, Event::SyncStatus { state, .. } if state == "error"))

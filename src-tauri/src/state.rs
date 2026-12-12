@@ -12,7 +12,7 @@ use anyhow::{anyhow, bail, Result};
 use mail_auth::MessageAuthenticator;
 use rusqlite::Connection;
 use serde::Serialize;
-use tokio::sync::{mpsc::UnboundedSender, Notify, Semaphore};
+use tokio::sync::{mpsc::UnboundedSender, watch, Notify, Semaphore};
 use zeroize::Zeroizing;
 
 use crate::db::{
@@ -72,8 +72,12 @@ pub struct Trouble {
 pub enum SyncCmd {
     Poke,
     Flush,
-    Reconnect,
-    Stop,
+}
+
+/// Dropping it stops the account.
+pub struct Syncer {
+    pub commands: UnboundedSender<SyncCmd>,
+    pub reconnect: watch::Sender<()>,
 }
 
 pub type EventSink = Arc<dyn Fn(Event) + Send + Sync>;
@@ -84,7 +88,7 @@ pub struct AppState {
     pub key_mode: Mutex<Option<KeyMode>>,
     pub token: String,
     pub images_allowed: Mutex<HashSet<i64>>,
-    pub syncers: Mutex<HashMap<i64, UnboundedSender<SyncCmd>>>,
+    pub syncers: Mutex<HashMap<i64, Syncer>>,
     pub access_tokens: tokio::sync::Mutex<HashMap<i64, (String, Instant)>>,
     pub http: reqwest::Client,
     resolver: Mutex<Option<Arc<MessageAuthenticator>>>,
@@ -225,9 +229,7 @@ impl AppState {
     }
 
     fn close_store(&self) {
-        for (_, tx) in self.syncers.lock().unwrap().drain() {
-            tx.send(SyncCmd::Stop).ok();
-        }
+        self.syncers.lock().unwrap().clear();
         *self.db.lock().unwrap() = None;
         self.troubles.lock().unwrap().clear();
         self.outgoing_secrets.lock().unwrap().clear();
@@ -318,14 +320,21 @@ impl AppState {
     }
 
     pub fn send_to_syncer(&self, account_id: i64, cmd: SyncCmd) {
-        if let Some(tx) = self.syncers.lock().unwrap().get(&account_id) {
-            tx.send(cmd).ok();
+        if let Some(syncer) = self.syncers.lock().unwrap().get(&account_id) {
+            syncer.commands.send(cmd).ok();
         }
     }
 
-    pub fn send_to_all_syncers(&self, cmd: impl Fn() -> SyncCmd) {
-        for tx in self.syncers.lock().unwrap().values() {
-            tx.send(cmd()).ok();
+    pub fn poke_all(&self) {
+        for syncer in self.syncers.lock().unwrap().values() {
+            syncer.commands.send(SyncCmd::Poke).ok();
+        }
+    }
+
+    /// Drops every connection at once, whatever it is doing.
+    pub fn reconnect_all(&self) {
+        for syncer in self.syncers.lock().unwrap().values() {
+            syncer.reconnect.send_replace(());
         }
     }
 

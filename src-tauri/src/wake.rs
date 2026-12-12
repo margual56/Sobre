@@ -4,7 +4,7 @@ use anyhow::Result;
 use futures::StreamExt;
 use zbus::{Connection, Proxy};
 
-use crate::state::{AppState, SyncCmd};
+use crate::state::AppState;
 
 const NETWORK_CONNECTED: u32 = 70;
 
@@ -38,7 +38,7 @@ pub async fn watch(state: Arc<AppState>) -> Result<()> {
     let mut signals = futures::stream::select(woke_up, got_online);
     while let Some(reconnect) = signals.next().await {
         if reconnect {
-            state.send_to_all_syncers(|| SyncCmd::Reconnect);
+            state.reconnect_all();
         }
     }
     Ok(())

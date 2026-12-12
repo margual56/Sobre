@@ -292,9 +292,7 @@ mod tests {
         assert!(!has_untried(&client.state));
 
         server.contents().smtp_answer = None;
-        client
-            .state
-            .send_to_all_syncers(|| crate::state::SyncCmd::Reconnect);
+        client.state.reconnect_all();
         client
             .until("the delivery", || server.contents().sent.len() == 1)
             .await;

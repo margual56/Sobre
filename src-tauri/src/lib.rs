@@ -153,7 +153,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
             let state = app.state::<Arc<AppState>>();
             match event.id().as_ref() {
                 "open" | "problem" => window::show_main(app),
-                "check" => state.send_to_all_syncers(|| state::SyncCmd::Poke),
+                "check" => state.poke_all(),
                 "compose" => window::compose(app),
                 "lock" => {
                     if state.mode() == Some(KeyMode::Passphrase) {
