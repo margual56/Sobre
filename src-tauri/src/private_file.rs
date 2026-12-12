@@ -7,7 +7,7 @@ use std::{
 
 use anyhow::Result;
 
-/// Kept in memory, and cleared at logout, where the system provides it.
+// Kept in memory, and cleared at logout, where the system provides it.
 pub fn runtime_dir() -> PathBuf {
     std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)

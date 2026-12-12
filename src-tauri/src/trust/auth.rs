@@ -52,9 +52,7 @@ pub struct AuthReport {
     pub summary: String,
 }
 
-/// Parse one `Authentication-Results` header value (RFC 8601).
 pub fn parse_authentication_results(value: &str) -> Option<ProviderResults> {
-    // Comments can contain semicolons and equals signs; drop them first.
     let mut clean = String::with_capacity(value.len());
     let mut depth = 0;
     for c in value.chars() {
@@ -89,7 +87,6 @@ pub fn parse_authentication_results(value: &str) -> Option<ProviderResults> {
             "dmarc" => &mut out.dmarc,
             _ => continue,
         };
-        // Several DKIM results may be listed; a pass wins.
         if slot.as_deref() != Some("pass") {
             *slot = Some(result);
         }
@@ -114,7 +111,7 @@ const PROVIDER_AUTHSERV: &[(&str, &[&str])] = &[
     ("web.de", &["web.de"]),
 ];
 
-/// A header is only believed when it was written by the server we fetch from.
+// Anyone can add this header, so only trust the one our own server wrote.
 pub fn authserv_is_trusted(authserv_id: &str, imap_host: &str) -> bool {
     let id_tail = host_tail(authserv_id);
     let imap_tail = host_tail(imap_host);
@@ -161,7 +158,6 @@ async fn dmarc_policy(resolver: &MessageAuthenticator, from_domain: &str) -> Opt
     None
 }
 
-/// Combine the evidence into one verdict. Pure, so it can be tested offline.
 pub fn decide(
     dkim: &[DkimCheck],
     provider: Option<&ProviderResults>,
@@ -233,7 +229,6 @@ fn describe(result: &DkimResult) -> (String, String) {
     }
 }
 
-/// Verify a raw message. Needs DNS for DKIM keys and the DMARC policy.
 pub async fn verify(resolver: &MessageAuthenticator, raw: &[u8], imap_host: &str) -> AuthReport {
     let parsed = parse::parse(raw);
     let (from, reply_to, provider) = match &parsed {
@@ -337,8 +332,6 @@ mod tests {
         assert!(authserv_is_trusted("mail.example.org", "imap.example.org"));
         assert!(!authserv_is_trusted("mx.google.com", "imap.example.org"));
         assert!(!authserv_is_trusted("attacker.example", "imap.gmail.com"));
-        // A forged header below the real one is ignored; a forged header on top
-        // of nothing is rejected by its authserv-id.
         let forged = vec!["attacker.example; dmarc=pass header.from=bank.example".to_string()];
         assert!(provider_results(&forged, "imap.gmail.com").is_none());
         let real_then_forged = vec![
@@ -372,12 +365,10 @@ mod tests {
         );
         assert_eq!(decide(&[], Some(&pass), None).0, Verdict::Verified);
         assert_eq!(decide(&[], Some(&fail), Some("reject")).0, Verdict::Failed);
-        // Tampered body: the aligned signature no longer verifies.
         assert_eq!(
             decide(&[check("example.com", "fail", true)], None, None).0,
             Verdict::Failed
         );
-        // Signed by a mailing service only: proves nothing about the From domain.
         assert_eq!(
             decide(
                 &[check("sendgrid.net", "pass", false)],
@@ -387,11 +378,8 @@ mod tests {
             .0,
             Verdict::Unverified
         );
-        // Unsigned mail from an enforcing domain may have passed on SPF, which
-        // cannot be checked here: not proof of forgery.
         assert_eq!(decide(&[], None, Some("reject")).0, Verdict::Unverified);
         assert_eq!(decide(&[], None, None).0, Verdict::Unverified);
-        // A local DNS hiccup must not turn into "failed".
         assert_eq!(
             decide(
                 &[check("example.com", "error", true)],

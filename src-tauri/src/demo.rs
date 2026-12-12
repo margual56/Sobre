@@ -26,7 +26,6 @@ struct Sample {
     seen: bool,
     flagged: bool,
     answered: bool,
-    /// None leaves the message unchecked, as sent mail is.
     verdict: Option<Verdict>,
     text: &'static str,
     html: Option<&'static str>,
@@ -240,7 +239,6 @@ fn report(s: &Sample, verdict: Verdict) -> AuthReport {
     }
 }
 
-/// Fill an empty store with one made-up account and its mail.
 pub fn seed(conn: &Connection) -> Result<()> {
     let account = Account {
         id: 0,

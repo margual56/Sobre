@@ -37,7 +37,6 @@ pub struct Status {
     key_mode: Option<KeyMode>,
     has_tray: bool,
     demo: bool,
-    /// `missing-library`, or the error the tray gave.
     tray_problem: Option<String>,
 }
 
@@ -50,7 +49,7 @@ pub fn app_status(state: Shared) -> Cmd<Status> {
         (Some(_), true) => "ready",
         (Some(_), false) => "locked",
     };
-    // Read once: taking this lock twice in one expression deadlocks.
+    // Taking this lock twice in one expression deadlocks.
     let tray_problem = state.tray_problem.lock().unwrap().clone();
     Ok(Status {
         stage,
@@ -61,7 +60,6 @@ pub fn app_status(state: Shared) -> Cmd<Status> {
     })
 }
 
-/// First run: `passphrase` chooses passphrase mode, `None` the system wallet.
 #[tauri::command]
 pub async fn create_store(state: Shared<'_>, passphrase: Option<String>) -> Cmd<()> {
     let state = state.inner().clone();
@@ -86,7 +84,6 @@ pub async fn unlock(state: Shared<'_>, passphrase: Option<String>) -> Cmd<()> {
     }
     let shared = state.inner().clone();
     let worker = shared.clone();
-    // Argon2 is deliberately slow; keep it off the UI thread.
     fail(blocking(move || worker.unlock(passphrase.as_deref())).await)?;
     sync::start_all(&shared);
     Ok(())
@@ -131,7 +128,6 @@ pub struct NewAccount {
     #[serde(default)]
     username: Option<String>,
     config: ServerConfig,
-    /// Absent when signing in with OAuth.
     #[serde(default)]
     password: Option<String>,
 }
@@ -213,7 +209,6 @@ async fn add_account_inner(
         (None, None) => unreachable!("checked above"),
     };
 
-    // Prove the sign-in works before saving anything.
     let mut conn = imap::connect(
         &account.imap_host,
         account.imap_port,
@@ -319,7 +314,6 @@ pub fn get_conversation(state: Shared, id: i64) -> Cmd<Vec<MessageRow>> {
     fail(state.with_db(|c| store::conversation(c, id)))
 }
 
-/// The messages that an action on a conversation applies to.
 #[tauri::command]
 pub fn conversation_ids(state: Shared, id: i64) -> Cmd<Vec<i64>> {
     fail(state.with_db(|c| store::conversation_in_folder(c, id)))
@@ -352,7 +346,6 @@ pub async fn get_message(state: Shared<'_>, id: i64) -> Cmd<MessageDetail> {
     let state = state.inner().clone();
     fail(
         async {
-            // Large messages are fetched on first open.
             let opened = sync::read_message(&state, id).await?;
             let row = state
                 .with_db(|c| store::message(c, id))?
@@ -361,7 +354,7 @@ pub async fn get_message(state: Shared<'_>, id: i64) -> Cmd<MessageDetail> {
                 .with_db(|c| store::message_extra(c, id))?
                 .ok_or_else(|| anyhow!("message not found"))?;
             let pgp = opened.info.clone();
-            // An image address could carry decrypted text out, so always ask first.
+            // Image addresses can leak decrypted text.
             let images_trusted = !pgp.as_ref().is_some_and(|p| p.encrypted)
                 && state.with_db(|c| store::images_trusted(c, &row.from_addr))?;
             let rendered = protocol::document(&state, id, &opened.raw, View::Auto, false, false);
@@ -412,7 +405,6 @@ pub async fn get_message(state: Shared<'_>, id: i64) -> Cmd<MessageDetail> {
     )
 }
 
-/// How to leave a mailing list, best method first.
 enum UnsubscribePlan {
     OneClick(String),
     Mail {
@@ -514,7 +506,6 @@ pub async fn unsubscribe(state: Shared<'_>, id: i64) -> Cmd<Option<String>> {
     )
 }
 
-/// Plain text of a message, for quoting in a reply.
 #[tauri::command]
 pub async fn quote_text(state: Shared<'_>, id: i64) -> Cmd<String> {
     let opened = fail(sync::read_message(state.inner(), id).await)?;
@@ -580,11 +571,10 @@ pub fn sync_now(state: Shared) -> Cmd<()> {
 #[tauri::command]
 pub fn load_older(state: Shared, folder_id: i64) -> Cmd<()> {
     let folder = fail(state.with_db(|c| store::folder(c, folder_id)))?.ok_or("folder not found")?;
-    state.tell(folder.account_id, SyncCmd::LoadOlder(folder_id));
+    state.send_to_syncer(folder.account_id, SyncCmd::LoadOlder(folder_id));
     Ok(())
 }
 
-/// Open a link from a message in the system browser. Only web and mail links.
 #[tauri::command]
 pub fn open_link(app: AppHandle, url: String) -> Cmd<()> {
     let parsed = url::Url::parse(&url).map_err(|e| e.to_string())?;
@@ -607,7 +597,7 @@ fn attachment(msg: &mail_parser::Message, index: u32) -> Result<(String, Vec<u8>
         .attachment(index)
         .ok_or_else(|| anyhow!("no such attachment"))?;
     let name = mail_parser::MimeHeaders::attachment_name(part).unwrap_or("attachment");
-    // Keep only the file name: a sender must not choose where the file lands.
+    // A sender must not choose where the file lands.
     let safe: String = name
         .rsplit(['/', '\\'])
         .next()
@@ -646,8 +636,6 @@ pub async fn save_attachment(
     Ok(Some(path.display().to_string()))
 }
 
-/// Write decrypted data to a file only this user can read, in memory where the
-/// system allows it. It is removed when the app exits or locks.
 fn write_private(state: &AppState, name: &str, data: &[u8]) -> Result<std::path::PathBuf> {
     let dir = private_file::runtime_dir()
         .join(format!("sobre-{}", key::to_hex(&key::random_bytes::<8>())));
@@ -684,14 +672,12 @@ pub async fn pick_files(app: AppHandle) -> Cmd<Vec<String>> {
         .collect())
 }
 
-/// Run something slow, such as gpg, away from the async threads.
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<T> {
     tokio::task::spawn_blocking(work).await?
 }
 
-/// Whether mail from `email` to these recipients can be signed and encrypted.
 #[tauri::command]
 pub async fn pgp_status(email: String, recipients: Vec<String>) -> Cmd<pgp::Status> {
     fail(blocking(move || Gpg::default().status(&email, &recipients)).await)
@@ -704,7 +690,6 @@ pub async fn pgp_create_key(state: Shared<'_>, account_id: i64) -> Cmd<()> {
     fail(blocking(move || Gpg::default().create_key(&account.display_name, &account.email)).await)
 }
 
-/// Messages opened before may read differently once the keyring changes.
 async fn change_keys<T: Send + 'static>(
     state: &AppState,
     work: impl FnOnce() -> Result<T> + Send + 'static,
@@ -714,7 +699,6 @@ async fn change_keys<T: Send + 'static>(
     Ok(result)
 }
 
-/// Import keys from a file the user picks. Returns the names on them.
 #[tauri::command]
 pub async fn pgp_import_file(app: AppHandle, state: Shared<'_>) -> Cmd<Vec<String>> {
     change_keys(&state, move || {
@@ -738,7 +722,6 @@ pub async fn pgp_import_attachment(state: Shared<'_>, id: i64, index: u32) -> Cm
     change_keys(&state, move || Gpg::default().import(&data)).await
 }
 
-/// Save the public key of an account to a file. Returns its path.
 #[tauri::command]
 pub async fn pgp_export_key(app: AppHandle, email: String) -> Cmd<Option<String>> {
     fail(
@@ -766,13 +749,11 @@ pub async fn pgp_mark_verified(state: Shared<'_>, fingerprint: String) -> Cmd<()
     change_keys(&state, move || Gpg::default().mark_verified(&fingerprint)).await
 }
 
-/// Try again to open a message, after a wrong passphrase for example.
 #[tauri::command]
 pub fn pgp_retry(state: Shared) {
     state.opened_pgp.lock().unwrap().clear();
 }
 
-/// Save a draft over its previous version. Returns the id of this version.
 #[tauri::command]
 pub async fn save_draft(state: Shared<'_>, draft: smtp::Draft) -> Cmd<String> {
     let account_id = draft.account_id;
@@ -796,7 +777,7 @@ pub async fn save_draft(state: Shared<'_>, draft: smtp::Draft) -> Cmd<String> {
         }
         .await,
     )?;
-    state.tell(account_id, SyncCmd::Flush);
+    state.send_to_syncer(account_id, SyncCmd::Flush);
     state.emit(crate::state::Event::MailChanged { account_id });
     Ok(id)
 }
@@ -806,7 +787,6 @@ pub fn discard_draft(state: Shared, account_id: i64, draft_id: String) -> Cmd<()
     fail(drafts::discard(&state, account_id, &draft_id))
 }
 
-/// Read a message from the drafts folder back into the compose window.
 #[tauri::command]
 pub async fn open_draft(state: Shared<'_>, id: i64) -> Cmd<drafts::Saved> {
     let state = state.inner().clone();
@@ -1029,7 +1009,6 @@ pub async fn clear_storage(state: Shared<'_>, what: String) -> Cmd<u64> {
                     "mail" => c.execute_batch("DELETE FROM messages_fts; DELETE FROM messages; DELETE FROM threads; UPDATE folders SET uidvalidity = NULL;")?,
                     other => bail!("cannot clear {other}"),
                 }
-                // Deleting only marks pages free; this hands them back to the disk.
                 c.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?;
                 Ok(())
             })?;
@@ -1055,7 +1034,6 @@ pub struct Settings {
     check_updates: bool,
     #[serde(default = "yes")]
     conversations: bool,
-    /// system | light | dark
     #[serde(default = "default_theme")]
     theme: String,
 }
@@ -1114,8 +1092,6 @@ pub fn set_settings(app: AppHandle, state: Shared, settings: Settings) -> Cmd<()
     .map_err(|e| e.to_string())
 }
 
-/// Look for a newer release. Only AppImage copies can replace themselves, so
-/// other installs report nothing. `force` ignores the startup setting.
 #[tauri::command]
 pub async fn check_update(
     app: AppHandle,
@@ -1167,15 +1143,12 @@ pub fn restart_app(app: AppHandle) {
     app.restart();
 }
 
-/// Show a mailbox of made-up mail in place of the real one.
 #[tauri::command]
 pub async fn enter_demo(state: Shared<'_>) -> Cmd<()> {
     let state = state.inner().clone();
     fail(blocking(move || state.enter_demo()).await)
 }
 
-/// Back to the real mailbox. Wallet mode reopens by itself; passphrase mode
-/// lands on the unlock screen.
 #[tauri::command]
 pub async fn leave_demo(state: Shared<'_>) -> Cmd<()> {
     let shared = state.inner().clone();
@@ -1201,7 +1174,6 @@ pub fn install_status() -> crate::install::InstallStatus {
     crate::install::status()
 }
 
-/// Copy this AppImage to the user's programs folder and add it to the menu.
 #[tauri::command]
 pub async fn install_app() -> Cmd<crate::install::InstallStatus> {
     fail(

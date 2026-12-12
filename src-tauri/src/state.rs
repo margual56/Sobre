@@ -17,7 +17,6 @@ use crate::db::{
     key::{self, KeyConfig, KeyMode},
 };
 
-/// What the backend tells the UI (and the tray) about.
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
@@ -41,13 +40,11 @@ pub enum Event {
     Sent,
     ThemeChanged,
     Locked,
-    /// The store behind the window was swapped; start over.
     Reset,
 }
 
 pub enum SyncCmd {
     Poke,
-    /// Send queued changes without syncing any folder.
     Flush,
     LoadOlder(i64),
     Stop,
@@ -70,7 +67,6 @@ pub struct AppState {
     pub tray_problem: Mutex<Option<String>>,
     demo: std::sync::atomic::AtomicBool,
     pub compose_drafts: Mutex<HashMap<u32, serde_json::Value>>,
-    /// PGP messages opened in this session, by the SHA-256 of their source.
     pub opened_pgp: Mutex<HashMap<[u8; 32], Arc<crate::pgp::Opened>>>,
     pub pgp_turn: tokio::sync::Mutex<()>,
     sink: Mutex<Option<EventSink>>,
@@ -117,7 +113,6 @@ impl AppState {
         self.db.lock().unwrap().is_some()
     }
 
-    /// Run `f` against the open database.
     pub fn with_db<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         let guard = self.db.lock().unwrap();
         let conn = guard
@@ -135,7 +130,6 @@ impl AppState {
         *self.key_mode.lock().unwrap() = Some(mode);
     }
 
-    /// First run: create the store with a wallet-held key.
     pub fn create_with_wallet(&self) -> Result<()> {
         let key = key::wallet_key(true)?;
         let conn = db::open(&self.data_dir, &key)?;
@@ -148,7 +142,6 @@ impl AppState {
         Ok(())
     }
 
-    /// First run: create the store under a passphrase.
     pub fn create_with_passphrase(&self, passphrase: &str) -> Result<()> {
         check_passphrase(passphrase)?;
         let salt = key::random_bytes::<16>();
@@ -163,7 +156,6 @@ impl AppState {
         Ok(())
     }
 
-    /// Open an existing store. Wallet mode needs no input.
     pub fn unlock(&self, passphrase: Option<&str>) -> Result<()> {
         let config =
             KeyConfig::load(&self.data_dir)?.ok_or_else(|| anyhow!("no mail store yet"))?;
@@ -202,16 +194,12 @@ impl AppState {
         self.remove_temp_files();
     }
 
-    /// Swap in a throwaway store of made-up mail, for screenshots. It lives
-    /// beside the real one and is rebuilt on every entry; the real store is
-    /// closed, not touched.
     pub fn enter_demo(&self) -> Result<()> {
         self.close_store();
         let dir = self.data_dir.join("demo");
         if dir.exists() {
             std::fs::remove_dir_all(&dir)?;
         }
-        // Nothing in there is private, so the key is not a secret.
         let conn = db::open(&dir, &Zeroizing::new(*b"sobre-demo-mailbox-not-a-secret!"))?;
         crate::demo::seed(&conn)?;
         *self.db.lock().unwrap() = Some(conn);
@@ -220,13 +208,11 @@ impl AppState {
         Ok(())
     }
 
-    /// Close the demo store. The caller reopens the real one.
     pub fn leave_demo(&self) {
         self.close_store();
         self.demo.store(false, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Drop the key and every decrypted thing held in memory.
     pub fn lock(&self) {
         self.close_store();
         if let Ok(mut tokens) = self.access_tokens.try_lock() {
@@ -277,7 +263,6 @@ impl AppState {
         Ok(())
     }
 
-    /// DNS resolver for DKIM keys and DMARC records, built on first use.
     pub fn resolver(&self) -> Option<Arc<MessageAuthenticator>> {
         let mut guard = self.resolver.lock().unwrap();
         if guard.is_none() {
@@ -289,14 +274,14 @@ impl AppState {
         guard.clone()
     }
 
-    pub fn tell(&self, account_id: i64, cmd: SyncCmd) {
+    pub fn send_to_syncer(&self, account_id: i64, cmd: SyncCmd) {
         if let Some(tx) = self.syncers.lock().unwrap().get(&account_id) {
             tx.send(cmd).ok();
         }
     }
 
     pub fn poke(&self, account_id: i64) {
-        self.tell(account_id, SyncCmd::Poke);
+        self.send_to_syncer(account_id, SyncCmd::Poke);
     }
 
     pub fn remove_temp_files(&self) {

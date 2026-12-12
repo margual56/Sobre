@@ -12,7 +12,6 @@
   ] as const;
 
   const row = $derived(selectedRow());
-  // Blocking applies to the sender on screen, who may not be the one in the list.
   const sender = $derived((app.detail?.row ?? row)?.from_addr ?? "");
   const inJunk = $derived(row?.folder_role === "junk");
   const busy = $derived(Object.values(app.sync).some((s) => s.state === "syncing" || s.state === "connecting"));

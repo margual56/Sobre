@@ -11,7 +11,6 @@ fn data_url(mime: &str, data: &[u8]) -> String {
     format!("data:{mime};base64,{}", STANDARD.encode(data))
 }
 
-/// `l=` tag of a BIMI record.
 pub fn bimi_logo_url(record: &str) -> Option<String> {
     if !record
         .trim_start()
@@ -62,7 +61,6 @@ async fn lookup(state: &AppState, domain: &str, verified: bool) -> Option<(&'sta
     None
 }
 
-/// A data URL for the domain's icon, or `None` when it has none.
 pub async fn icon_for(state: &AppState, domain: &str, verified: bool) -> Result<Option<String>> {
     let domain = domain.trim().to_ascii_lowercase();
     if domain.is_empty() || !domain.contains('.') {

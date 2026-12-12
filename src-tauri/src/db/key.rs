@@ -18,11 +18,9 @@ pub enum KeyMode {
     Passphrase,
 }
 
-/// The only file stored outside the encrypted database. It holds nothing secret.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KeyConfig {
     pub mode: KeyMode,
-    /// Hex Argon2 salt, present in passphrase mode.
     #[serde(default)]
     pub salt: Option<String>,
 }
@@ -70,7 +68,6 @@ fn wallet_entry() -> Result<keyring::Entry> {
     keyring::Entry::new(KEYRING_SERVICE, KEYRING_DB_USER).context("opening the system wallet")
 }
 
-/// Fetch the wallet key, creating it on first use.
 pub fn wallet_key(create: bool) -> Result<DbKey> {
     let entry = wallet_entry()?;
     match entry.get_password() {
@@ -104,7 +101,6 @@ pub fn delete_wallet_key() -> Result<()> {
 }
 
 pub fn derive_key(passphrase: &str, salt: &[u8]) -> Result<DbKey> {
-    // 64 MiB, 3 passes: about half a second on a desktop CPU.
     let params = Params::new(64 * 1024, 3, 1, Some(32)).map_err(|e| anyhow!("{e}"))?;
     let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
     let mut key = Zeroizing::new([0u8; 32]);
@@ -114,7 +110,6 @@ pub fn derive_key(passphrase: &str, salt: &[u8]) -> Result<DbKey> {
     Ok(key)
 }
 
-/// Account secrets live in the wallet in wallet mode.
 pub fn wallet_secret_get(account_key: &str) -> Result<Option<String>> {
     let entry = keyring::Entry::new(KEYRING_SERVICE, account_key)?;
     match entry.get_password() {

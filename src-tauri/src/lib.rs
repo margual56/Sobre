@@ -26,7 +26,6 @@ use tauri_plugin_notification::NotificationExt as _;
 use db::key::{KeyConfig, KeyMode};
 use state::{AppState, Event};
 
-/// The tray needs an AppIndicator library that many desktops do not ship.
 pub fn tray_available() -> bool {
     if !cfg!(target_os = "linux") {
         return true;
@@ -143,7 +142,7 @@ fn on_event(app: &AppHandle, state: &AppState, event: Event) {
             }
         }
         Event::Locked => {
-            // Compose windows hold decrypted text; they go when the store locks.
+            // Compose windows hold decrypted text.
             for (label, window) in app.webview_windows() {
                 if label.starts_with("compose-") {
                     window.destroy().ok();
@@ -177,7 +176,6 @@ pub fn run() {
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
-            // `sobre --demo` while already running switches this instance over.
             if args.iter().any(|a| a == "--demo") {
                 let state = app.state::<Arc<AppState>>();
                 if !state.is_demo() {
@@ -283,7 +281,6 @@ pub fn run() {
                     .map_err(|e| log::error!("demo mailbox: {e:#}"))
                     .ok();
             }
-            // Wallet mode opens without asking; passphrase mode waits for the user.
             if demo {
             } else if let Ok(Some(KeyConfig {
                 mode: KeyMode::Wallet,
@@ -299,7 +296,6 @@ pub fn run() {
                 }
             }
 
-            // Why there is no tray icon, when there is none; the UI warns about it.
             let tray_problem = if !tray_available() {
                 Some("missing-library".to_string())
             } else {
@@ -318,14 +314,12 @@ pub fn run() {
                 .inner_size(1180.0, 760.0)
                 .min_inner_size(720.0, 420.0)
                 .visible(!minimized)
-                // No cookies, cache or storage written to disk by the webview.
                 .incognito(true)
                 .on_navigation(move |url| allow_navigation(&nav_app, &token, url))
                 .build()?;
             let hide_target = window.clone();
             window.on_window_event(move |event| {
                 if let WindowEvent::CloseRequested { api, .. } = event {
-                    // With a tray the app keeps running in the background.
                     if has_tray {
                         api.prevent_close();
                         hide_target.hide().ok();

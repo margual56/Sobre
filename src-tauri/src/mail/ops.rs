@@ -31,7 +31,6 @@ pub enum Op {
         role: String,
         raw: String,
     },
-    /// Upload a draft, then remove the older versions named in `replaces`.
     SaveDraft {
         message_id: String,
         raw: String,
@@ -44,7 +43,7 @@ pub enum Op {
 
 pub fn enqueue(state: &AppState, account_id: i64, op: &Op) -> Result<()> {
     state.with_db(|conn| store::push_op(conn, account_id, &serde_json::to_string(op)?))?;
-    state.tell(
+    state.send_to_syncer(
         account_id,
         match op {
             Op::SaveDraft { .. } | Op::DiscardDraft { .. } => SyncCmd::Flush,
@@ -160,12 +159,10 @@ async fn apply(
     Ok(())
 }
 
-/// Find messages by Message-ID in the selected folder.
 async fn find_message(
     conn: &mut Conn,
     message_id: &str,
 ) -> Result<Vec<u32>, async_imap::error::Error> {
-    // The id goes into a quoted string.
     if message_id
         .chars()
         .any(|c| c.is_control() || c == '"' || c == '\\')

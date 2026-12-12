@@ -99,7 +99,6 @@
   .right { flex: 1; min-width: 0; }
   .divider { width: 5px; margin: 0 -2px; cursor: col-resize; z-index: 1; border-left: 1px solid var(--line); margin-left: 0; }
   .divider:hover, .dragging .divider { background: var(--accent-soft); }
-  /* While resizing, the iframe must not swallow the pointer. */
   .dragging :global(iframe) { pointer-events: none; }
   .toast {
     position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%); z-index: 50; max-width: min(640px, 90vw);

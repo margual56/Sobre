@@ -2,7 +2,6 @@
   import { TriangleAlert, X } from "@lucide/svelte";
   import { app } from "$lib/app.svelte";
 
-  // Dismissed for this run only; it comes back on the next start.
   let dismissed = $state(false);
   const missing = $derived(app.trayProblem === "missing-library");
 </script>

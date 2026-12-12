@@ -5,7 +5,6 @@
   import { senderLabel, shortDate } from "$lib/format";
   import Avatar from "./Avatar.svelte";
 
-  // Rows are fixed height, so only the visible slice is rendered.
   const ROW = 76;
   let viewport = $state<HTMLDivElement>();
   let scrollTop = $state(0);
@@ -15,7 +14,6 @@
   const last = $derived(Math.min(app.messages.length, Math.ceil((scrollTop + height) / ROW) + 6));
   const visible = $derived(app.messages.slice(first, last));
 
-  // Older mail is only fetched for one concrete folder.
   const olderFolder = $derived.by(() => {
     if (app.filter.search.trim()) return null;
     if (app.filter.folderId !== null) return app.filter.folderId;
@@ -24,7 +22,6 @@
   });
 
   $effect(() => {
-    // Keep the keyboard selection in view.
     const i = app.messages.findIndex((m) => m.id === app.selectedId);
     if (i < 0 || !viewport) return;
     const top = i * ROW;

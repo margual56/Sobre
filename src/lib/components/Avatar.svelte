@@ -5,7 +5,6 @@
 
   let { name, addr, verified = false, size = 36 }: { name: string; addr: string; verified?: boolean; size?: number } = $props();
 
-  // One lookup per domain per session; the backend caches across sessions.
   const cache: Map<string, Promise<string | null>> = ((globalThis as any).__iconCache ??= new Map());
 
   const brand = $derived(serviceIcon(addr));

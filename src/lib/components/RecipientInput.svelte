@@ -13,7 +13,6 @@
     if (fresh.length) value = [...value, ...fresh];
   }
 
-  /** Turn whatever is typed so far into a bubble. */
   function commit() {
     add([text.replace(/[,;\s]+$/, "")]);
     text = "";
@@ -21,7 +20,6 @@
 
   function keydown(e: KeyboardEvent) {
     if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
-      // Sending: keep the half-typed address, then let the form handle the key.
       commit();
     } else if ([",", ";", " ", "Enter"].includes(e.key)) {
       e.preventDefault();
@@ -29,7 +27,6 @@
     } else if (e.key === "Tab" && text.trim()) {
       commit();
     } else if (e.key === "Backspace" && text === "" && value.length) {
-      // Pull the last bubble back into the field to correct it.
       e.preventDefault();
       text = value[value.length - 1];
       value = value.slice(0, -1);
@@ -38,7 +35,6 @@
 
   function paste(e: ClipboardEvent) {
     const pasted = e.clipboardData?.getData("text") ?? "";
-    // Handles lists and "Name <address>" forms copied from elsewhere.
     const found = pasted.match(/[^\s<>,;"']+@[^\s<>,;"']+/g);
     if (found && (found.length > 1 || /[\s,;<]/.test(pasted.trim()))) {
       e.preventDefault();

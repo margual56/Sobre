@@ -36,7 +36,6 @@ fn param(url: &Url, name: &str) -> Option<String> {
         .map(|(_, v)| v.into_owned())
 }
 
-/// Render a stored message for the reader.
 pub fn document(
     state: &AppState,
     message_id: i64,

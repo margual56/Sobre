@@ -12,19 +12,14 @@ export interface ComposeInit {
   inReplyTo: string | null;
   references: string | null;
   replyToId: number | null;
-  // Carried over when a draft moves to its own window.
   bcc?: string;
-  /** Text to answer or forward; the signature goes above it. */
   quote?: string;
   markdown?: boolean;
   files?: string[];
-  /** The saved draft this continues. */
   draftId?: string | null;
-  /** Has text that was not saved before moving to another window. */
   unsaved?: boolean;
   sign?: boolean;
   encrypt?: boolean;
-  /** Quotes a message that arrived encrypted. */
   quotesEncrypted?: boolean;
 }
 
@@ -39,9 +34,7 @@ export const app = $state({
   messages: [] as MessageRow[],
   selectedId: null as number | null,
   detail: null as MessageDetail | null,
-  /** The conversation around the message being read, oldest first. */
   conversation: [] as MessageRow[],
-  /** Whether the list shows one row per conversation. */
   grouped: true,
   detailError: "",
   loadingDetail: false,
@@ -52,13 +45,11 @@ export const app = $state({
   dialog: null as null | "settings" | "account" | "stats",
   link: null as string | null,
   theme: "system" as Theme,
-  /** Whether the effective theme is dark, after resolving `system`. */
   dark: false,
   question: null as null | { text: string; ok: string; answer: (yes: boolean) => void },
 });
 
-/** Ask a yes/no question in the app's own dialog. The webview's `confirm()`
- *  is not usable here: it returns at once without waiting for an answer. */
+// The webview's confirm() returns at once without waiting for an answer.
 export function ask(text: string, ok = "OK"): Promise<boolean> {
   return new Promise((resolve) => {
     app.question = {
@@ -81,7 +72,6 @@ export function applyTheme(theme: Theme) {
   else document.documentElement.dataset.theme = theme;
 }
 
-/** Read the saved display settings; only possible once the store is unlocked. */
 export async function loadDisplay() {
   try {
     const settings = await api.settings();
@@ -105,7 +95,6 @@ export function toast(text: string) {
   toastTimer = setTimeout(() => (app.toast = ""), 5000);
 }
 
-/** Run an action and surface any failure instead of losing it. */
 export async function attempt<T>(work: () => Promise<T>): Promise<T | undefined> {
   try {
     return await work();
@@ -150,7 +139,6 @@ export async function loadMessages() {
   if (token !== listToken) return;
   app.messages = rows;
   if (app.selectedId !== null && !rows.some((r) => r.id === app.selectedId)) {
-    // A new reply becomes the row of its conversation; keep reading where we were.
     const thread = app.detail?.row.thread;
     const row = app.grouped ? rows.find((r) => r.thread === thread) : undefined;
     app.selectedId = row?.id ?? null;
@@ -166,7 +154,6 @@ async function loadConversation(id: number) {
 
 let openToken = 0;
 
-/** Show a message in the reader without moving the selection in the list. */
 export async function open(id: number) {
   const token = ++openToken;
   app.detailError = "";
@@ -206,10 +193,8 @@ export async function select(id: number | null) {
 
 export const isUnread = (row: MessageRow) => !row.seen || (showsConversations() && row.thread_unread > 0);
 
-/** Search results are single messages even when folders are grouped. */
 export const showsConversations = () => app.grouped && !app.filter.search.trim();
 
-/** What an action on a list row applies to: the message, or its conversation in that folder. */
 async function targets(row: MessageRow): Promise<number[]> {
   return showsConversations() ? api.conversationIds(row.id) : [row.id];
 }
@@ -218,14 +203,12 @@ export function selectedRow(): MessageRow | null {
   return app.messages.find((m) => m.id === app.selectedId) ?? null;
 }
 
-/** Move the selection by one row; used after deleting and by j/k. */
 export function step(delta: number) {
   const i = app.messages.findIndex((m) => m.id === app.selectedId);
   const next = app.messages[i < 0 ? 0 : i + delta];
   if (next) void select(next.id);
 }
 
-/** Remove the selected message or conversation from view and pick its neighbour. */
 async function moveSelected(role: Parameters<typeof api.move>[1]) {
   const row = selectedRow();
   if (!row) return;
@@ -284,7 +267,6 @@ function quoted(text: string): string {
   return text.trimEnd().split("\n").map((line) => (line.startsWith(">") ? ">" + line : "> " + line)).join("\n");
 }
 
-/** The signature block of an account, with the blank line and "-- " mark before it. */
 export function signatureBlock(accountId: number | null): string {
   const text = app.accounts.find((a) => a.id === accountId)?.signature ?? "";
   return text.trim() ? `\n\n-- \n${text}` : "";
@@ -301,7 +283,6 @@ export async function startCompose(kind: "new" | "reply" | "replyAll" | "forward
   const text = (await attempt(() => api.quoteText(row.id))) ?? "";
   const when = new Date(row.date * 1000).toLocaleString();
   const who = row.from_name ? `${row.from_name} <${row.from_addr}>` : row.from_addr;
-  // Answers to encrypted mail quote it, so they start out encrypted too.
   const encrypted = detail.pgp?.encrypted ?? false;
   const secrecy = { sign: encrypted, encrypt: encrypted, quotesEncrypted: encrypted };
   const bare = row.subject.replace(/^((re|fwd?|rv|fw)\s*:\s*)+/i, "");
@@ -328,7 +309,6 @@ export async function startCompose(kind: "new" | "reply" | "replyAll" | "forward
   };
 }
 
-/** Continue writing the draft in the reader. */
 export async function editDraft(id: number) {
   const init = await attempt(() => api.openDraft<ComposeInit>(id));
   if (init) app.compose = init;
@@ -371,7 +351,6 @@ export async function startListening() {
         toast("Message sent.");
         break;
       case "reset":
-        // Another mailbox is behind the window now; forget everything shown.
         app.messages = [];
         app.detail = null;
         app.selectedId = null;

@@ -12,14 +12,11 @@ use crate::{
 };
 use oauth::ClientCredentials;
 
-/// What a connection authenticates with.
 pub enum Login {
     Password(String),
     Bearer(String),
 }
 
-/// Google shows app passwords with spaces ("abcd efgh ijkl mnop"). Remove them,
-/// and leave any other password unchanged.
 pub fn tidy_password(provider: Option<&str>, password: String) -> String {
     let compact: String = password.chars().filter(|c| !c.is_whitespace()).collect();
     if provider == Some("google")
@@ -46,7 +43,6 @@ pub fn oauth_client(state: &AppState, provider: &str) -> Result<ClientCredential
     })
 }
 
-/// Credentials for `account`, refreshing the OAuth access token when needed.
 pub async fn login_for(state: &AppState, account: &Account) -> Result<Login> {
     let mode = state
         .mode()

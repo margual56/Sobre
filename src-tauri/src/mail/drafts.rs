@@ -15,7 +15,6 @@ use crate::{
     state::{AppState, Event},
 };
 
-/// A saved draft, in the form the compose window starts from.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Saved {
@@ -35,9 +34,7 @@ pub struct Saved {
     pub draft_id: Option<String>,
 }
 
-/// Drop what is stored here about a draft. Returns every Message-ID it may have
-/// on the server: itself, and older versions that were still to be removed.
-fn forget(conn: &Connection, account_id: i64, draft_id: &str) -> Result<Vec<String>> {
+fn forget_local_copy(conn: &Connection, account_id: i64, draft_id: &str) -> Result<Vec<String>> {
     let mut on_server = vec![draft_id.to_string()];
     if let Some((op_id, replaces)) = store::queued_draft(conn, account_id, draft_id)? {
         on_server.extend(replaces);
@@ -51,8 +48,6 @@ fn forget(conn: &Connection, account_id: i64, draft_id: &str) -> Result<Vec<Stri
     Ok(on_server)
 }
 
-/// Store a draft, as made by `smtp::build_draft`, and queue its upload, replacing the version saved before.
-/// Returns the Message-ID that identifies this version.
 pub fn save(
     conn: &Connection,
     account: &Account,
@@ -70,7 +65,7 @@ pub fn save(
 
     let tx = conn.unchecked_transaction()?;
     let replaces = match replaces {
-        Some(old) => forget(conn, account.id, old)?,
+        Some(old) => forget_local_copy(conn, account.id, old)?,
         None => Vec::new(),
     };
     let new = NewMessage {
@@ -96,15 +91,13 @@ pub fn save(
     Ok(message_id)
 }
 
-/// Remove a draft here and on the server.
 pub fn discard(state: &AppState, account_id: i64, draft_id: &str) -> Result<()> {
-    let message_ids = state.with_db(|c| forget(c, account_id, draft_id))?;
+    let message_ids = state.with_db(|c| forget_local_copy(c, account_id, draft_id))?;
     ops::enqueue(state, account_id, &Op::DiscardDraft { message_ids })?;
     state.emit(Event::MailChanged { account_id });
     Ok(())
 }
 
-/// Addresses as the compose window takes them, separated by commas.
 fn address_line(contacts: &[parse::Contact]) -> String {
     contacts
         .iter()
@@ -124,14 +117,13 @@ fn address_line(contacts: &[parse::Contact]) -> String {
         .join(", ")
 }
 
-/// Read a draft back. `files` are copies of its attachments on disk.
 pub fn load(conn: &Connection, account_id: i64, raw: &[u8], files: Vec<String>) -> Result<Saved> {
     let msg = parse::parse(raw).ok_or_else(|| anyhow!("the draft cannot be read"))?;
     let envelope = parse::envelope(&msg);
     let body = parse::any_text(&msg).replace("\r\n", "\n");
     let reply_to_id = match &envelope.in_reply_to {
         Some(header) => {
-            let answered = threads::ids(header).next().unwrap_or_default();
+            let answered = threads::message_ids(header).next().unwrap_or_default();
             store::find_by_message_id(conn, account_id, None, answered)?
                 .first()
                 .map(|(id, _)| *id)
@@ -184,7 +176,6 @@ mod tests {
                 .formatted()
         };
 
-        // Nothing is required yet, and unfinished addresses are tolerated.
         let mut draft = smtp::Draft {
             account_id: account.id,
             to: vec!["unfinished".into()],
@@ -209,7 +200,6 @@ mod tests {
         let rows = listed();
         assert_eq!((rows.len(), rows[0].subject.as_str()), (1, "Re: Plans ñ"));
 
-        // Only the newest version is uploaded, and it still removes the first.
         let ops = store::pending_ops(&conn, account.id).unwrap();
         assert_eq!(ops.len(), 1);
         match serde_json::from_str(&ops[0].1).unwrap() {
@@ -229,8 +219,6 @@ mod tests {
         assert!(back.markdown && back.reply_to_id.is_some());
         assert_eq!(back.draft_id, Some(second.clone()));
 
-        // Uploaded before the first sync of the folder, it is downloaded again;
-        // later on it only takes over its new UID.
         let uid = || listed().first().map(|r| r.uid);
         conn.execute_batch("SAVEPOINT s").unwrap();
         store::draft_uploaded(&conn, account.id, &second, Some(77)).unwrap();
@@ -241,10 +229,12 @@ mod tests {
         assert_eq!(uid(), Some(77));
         conn.execute_batch("ROLLBACK TO s; RELEASE s").unwrap();
 
-        // A renumbered folder loses its downloads but not the unsent draft.
         store::clear_downloaded(&conn, rows[0].folder_id).unwrap();
         assert_eq!(listed().len(), 1);
-        assert_eq!(forget(&conn, account.id, &second).unwrap().len(), 2);
+        assert_eq!(
+            forget_local_copy(&conn, account.id, &second).unwrap().len(),
+            2
+        );
         assert!(listed().is_empty());
         assert!(store::pending_ops(&conn, account.id).unwrap().is_empty());
         std::fs::remove_dir_all(dir).ok();

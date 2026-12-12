@@ -65,7 +65,7 @@ async fn client_for(url: &Url) -> Result<reqwest::Client> {
         .build()?)
 }
 
-/// GET `url`, following redirects by hand so every hop is checked.
+// Follows redirects by hand so that every hop is checked.
 pub async fn fetch_public(url: &str, max_bytes: usize) -> Result<Fetched> {
     let mut current = Url::parse(url)?;
     for _ in 0..=MAX_REDIRECTS {
@@ -112,7 +112,6 @@ pub async fn fetch_public(url: &str, max_bytes: usize) -> Result<Fetched> {
     bail!("too many redirects")
 }
 
-/// POST a form body to a public HTTPS address. Redirects are not followed.
 pub async fn post_form_public(url: &str, body: &str) -> Result<()> {
     let url = Url::parse(url)?;
     if url.scheme() != "https" {
@@ -131,7 +130,7 @@ pub async fn post_form_public(url: &str, body: &str) -> Result<()> {
     Ok(())
 }
 
-/// Identify an image by its magic bytes; the declared type is not trusted.
+// The declared type is not trusted.
 pub fn sniff_image(data: &[u8]) -> Option<&'static str> {
     let head = &data[..data.len().min(512)];
     if head.starts_with(b"\x89PNG\r\n\x1a\n") {

@@ -59,7 +59,6 @@ CREATE TABLE IF NOT EXISTS messages (
 CREATE INDEX IF NOT EXISTS messages_by_folder_date ON messages (folder_id, date DESC);
 CREATE INDEX IF NOT EXISTS messages_by_from ON messages (from_addr);
 
--- Which conversation a Message-ID belongs to, including ones only seen in a reply.
 CREATE TABLE IF NOT EXISTS threads (
     account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
     message_id TEXT NOT NULL,

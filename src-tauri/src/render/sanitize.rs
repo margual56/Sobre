@@ -9,7 +9,6 @@ use std::{
 
 use ammonia::{Builder, UrlRelative};
 
-/// Scheme and host the reader iframe is served from.
 pub const ORIGIN: &str = "mailbody://localhost";
 
 pub struct SanitizeOptions<'a> {
@@ -115,7 +114,6 @@ fn scheme_of(value: &str) -> Option<String> {
     }
 }
 
-/// CSS values may not pull in anything external or run legacy script hooks.
 fn css_value_is_safe(value: &str) -> bool {
     let v: String = value
         .to_ascii_lowercase()
@@ -137,7 +135,6 @@ fn filter_stylesheet(css: &str) -> String {
     if css.to_ascii_lowercase().contains("</style") || css.contains('\\') {
         return String::new();
     }
-    // `@import ...;` and `@charset ...;` are statements, not blocks.
     let mut statements = String::with_capacity(css.len());
     let mut rest = css.as_str();
     while let Some(at) = rest
@@ -306,7 +303,6 @@ pub fn escape(text: &str) -> String {
     out
 }
 
-/// Escape plain text and turn bare http(s) URLs into links.
 pub fn plain_to_html(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 64);
     let mut rest = text;
@@ -367,7 +363,6 @@ pub fn host_tail(host: &str) -> String {
     if n <= 2 {
         return host;
     }
-    // Two-part public suffixes such as co.uk / com.au.
     let second = labels[n - 2];
     if labels[n - 1].len() == 2
         && matches!(second, "co" | "com" | "org" | "net" | "ac" | "gov" | "edu")
@@ -378,7 +373,6 @@ pub fn host_tail(host: &str) -> String {
     }
 }
 
-/// If the visible text of a link looks like a URL or host, which host is it?
 fn host_named_by_text(text: &str) -> Option<String> {
     let text = text.trim();
     if text.is_empty() || text.contains(char::is_whitespace) {
@@ -394,7 +388,6 @@ fn host_named_by_text(text: &str) -> Option<String> {
     (host.contains('.') && !host.ends_with('.')).then(|| host.to_string())
 }
 
-/// Every link in sanitised HTML as (target, visible text).
 fn anchors(sanitized: &str) -> Vec<(String, String)> {
     let mut found = Vec::new();
     let mut rest = sanitized;
@@ -415,7 +408,6 @@ fn anchors(sanitized: &str) -> Vec<(String, String)> {
     found
 }
 
-/// Scan sanitised HTML for links such as `<a href="https://evil.example">paypal.com</a>`.
 pub fn find_deceptive_links(sanitized: &str) -> Vec<String> {
     let mut found = Vec::new();
     for (href, text) in anchors(sanitized) {
@@ -551,7 +543,6 @@ mod tests {
         assert!(allowed.body.contains(
             "mailbody://localhost/t/1/img?u=https%3A%2F%2Ftracker.example%2Fp.gif%3Fu%3D1"
         ));
-        // Never the raw remote URL: every fetch goes through the proxy.
         assert!(!allowed.body.contains("src=\"https://"));
     }
 

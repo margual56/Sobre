@@ -49,18 +49,17 @@
     await attempt(loadMessages);
   }
 
-  // The account whose signature is being edited.
-  let signing = $state<number | null>(null);
+  let editingSignatureOf = $state<number | null>(null);
   let signature = $state("");
   function editSignature(id: number, current: string) {
-    signing = signing === id ? null : id;
+    editingSignatureOf = editingSignatureOf === id ? null : id;
     signature = current;
   }
   async function saveSignature(id: number) {
     await attempt(async () => {
       await api.setSignature(id, signature);
       app.accounts = await api.accounts();
-      signing = null;
+      editingSignatureOf = null;
     });
   }
 
@@ -131,12 +130,12 @@
           <button class="btn small danger" onclick={() => removeAccount(a.id, a.email)}><Trash2 size={14} />Remove</button>
         </span>
       </div>
-      {#if signing === a.id}
+      {#if editingSignatureOf === a.id}
         <div class="signature">
           <!-- svelte-ignore a11y_autofocus -->
           <textarea bind:value={signature} rows="4" autofocus placeholder="Added to the end of mail you write from this account"></textarea>
           <button class="btn small primary" onclick={() => saveSignature(a.id)}>Save</button>
-          <button class="btn small" onclick={() => (signing = null)}>Cancel</button>
+          <button class="btn small" onclick={() => (editingSignatureOf = null)}>Cancel</button>
         </div>
       {/if}
       {#if app.sync[a.id]?.state === "error"}<p class="error selectable">{app.sync[a.id].detail}</p>{/if}

@@ -6,14 +6,11 @@
   import { errorText, shortDate } from "$lib/format";
   import RecipientInput from "./RecipientInput.svelte";
 
-  // `standalone` is the compose window: it fills the window and closes it when done.
   let props: { init: ComposeInit; standalone?: boolean; onclose: () => void } = $props();
   const standalone = untrack(() => props.standalone ?? false);
-  // The parent re-creates this component per draft, so the first value is the only one.
   const init = untrack(() => props.init);
 
   let accountId = $state(init.accountId ?? app.accounts[0]?.id ?? 0);
-  // Addresses arrive as one string; "Name <address>" keeps its spaces.
   const list = (text: string | undefined) => (text ?? "").split(/[,;\n]/).map((x) => x.trim()).filter(Boolean);
   let to = $state(list(init.to));
   let cc = $state(list(init.cc));
@@ -29,7 +26,6 @@
   let bodyBox = $state<HTMLTextAreaElement>();
 
   $effect(() => {
-    // Replies start typing above the quote; new mail starts at the recipient.
     if (!bodyBox) return;
     bodyBox.setSelectionRange(0, 0);
     if (init.to) {
@@ -37,7 +33,6 @@
     }
   });
 
-  // Changing the sender swaps the signature, unless it was edited.
   let signature = signatureBlock(untrack(() => accountId));
   function senderChanged() {
     const next = signatureBlock(accountId);
@@ -71,7 +66,7 @@
     references: init.references,
     attachments: $state.snapshot(files),
     reply_to_id: init.replyToId,
-    draft_id: stored?.id ?? null,
+    draft_id: savedDraft?.id ?? null,
     sign,
     encrypt,
   });
@@ -80,74 +75,71 @@
   const AUTOSAVE_MS = 20_000;
   // Every save uploads the attachments again.
   const AUTOSAVE_FILES_MS = 120_000;
-  let stored = init.draftId ? { id: init.draftId, account: untrack(() => accountId) } : null;
-  let saved = init.unsaved ? "" : untrack(content);
-  let lastSave = Date.now();
-  let saving: Promise<void> = Promise.resolve();
-  let savedAt = $state("");
-  let done = false;
+  let savedDraft = init.draftId ? { id: init.draftId, account: untrack(() => accountId) } : null;
+  let savedContent = init.unsaved ? "" : untrack(content);
+  let lastSavedAt = Date.now();
+  let pendingSave: Promise<void> = Promise.resolve();
+  let savedAtLabel = $state("");
+  let closed = false;
 
-  /** A draft saved under another sender is in the wrong mailbox; remove it there. */
   async function dropForeignDraft() {
-    if (!stored || stored.account === accountId) return;
-    await api.discardDraft(stored.account, stored.id);
-    stored = null;
+    if (!savedDraft || savedDraft.account === accountId) return;
+    await api.discardDraft(savedDraft.account, savedDraft.id);
+    savedDraft = null;
   }
 
-  /** Save to the drafts folder if anything changed. Saves run one at a time. */
   function save(): Promise<void> {
-    const next = saving.then(async () => {
+    const next = pendingSave.then(async () => {
       const now = content();
-      if (done || now === saved) return;
+      if (closed || now === savedContent) return;
       await dropForeignDraft();
       const draft = message();
-      stored = { id: await api.saveDraft(draft), account: draft.account_id };
-      saved = now;
-      lastSave = Date.now();
-      savedAt = shortDate(lastSave / 1000);
+      savedDraft = { id: await api.saveDraft(draft), account: draft.account_id };
+      savedContent = now;
+      lastSavedAt = Date.now();
+      savedAtLabel = shortDate(lastSavedAt / 1000);
     });
-    saving = next.catch(() => {});
+    pendingSave = next.catch(() => {});
     return next;
   }
 
   $effect(() => {
     const timer = setInterval(() => {
-      if (sending || (files.length && Date.now() - lastSave < AUTOSAVE_FILES_MS)) return;
+      if (sending || (files.length && Date.now() - lastSavedAt < AUTOSAVE_FILES_MS)) return;
       save().catch((e) => (error = `The draft could not be saved: ${errorText(e)}`));
     }, AUTOSAVE_MS);
     return () => clearInterval(timer);
   });
 
   function finish() {
-    done = true;
+    closed = true;
     props.onclose();
   }
 
   async function close() {
     if (sending) return;
-    const before = stored;
+    const before = savedDraft;
     try {
       await save();
     } catch (e) {
       if (!(await ask(`The draft could not be saved: ${errorText(e)} Close anyway and lose it?`, "Close"))) return;
     }
-    if (stored !== before) toast("Saved in Drafts.");
+    if (savedDraft !== before) toast("Saved in Drafts.");
     finish();
   }
 
   async function discard() {
     if (sending) return;
-    if ((content() !== saved || stored) && !(await ask("Discard this message?", "Discard"))) return;
-    await saving;
-    if (stored) await attempt(() => api.discardDraft(stored!.account, stored!.id));
+    if ((content() !== savedContent || savedDraft) && !(await ask("Discard this message?", "Discard"))) return;
+    await pendingSave;
+    if (savedDraft) await attempt(() => api.discardDraft(savedDraft!.account, savedDraft!.id));
     finish();
   }
 
-  /** Continue this draft in a window of its own. */
   async function popOut() {
     try {
       await save().catch(() => {});
-      await api.openComposeWindow({ ...init, quote: undefined, draftId: stored?.id, unsaved: content() !== saved, accountId, to: to.join(", "), cc: cc.join(", "), bcc: bcc.join(", "), subject, body, markdown, sign, encrypt, files: $state.snapshot(files) });
+      await api.openComposeWindow({ ...init, quote: undefined, draftId: savedDraft?.id, unsaved: content() !== savedContent, accountId, to: to.join(", "), cc: cc.join(", "), bcc: bcc.join(", "), subject, body, markdown, sign, encrypt, files: $state.snapshot(files) });
       finish();
     } catch (e) {
       error = errorText(e);
@@ -169,7 +161,7 @@
     if (init.quotesEncrypted && !encrypt && !(await ask("This message quotes one that arrived encrypted. Send it without encryption?", "Send"))) return;
     sending = true;
     try {
-      await saving;
+      await pendingSave;
       await dropForeignDraft();
       await api.send(message());
       finish();
@@ -243,7 +235,7 @@
         <label class="md" title={why || "Let the recipient check that you wrote this"}><input type="checkbox" bind:checked={sign} disabled={!!why && !sign} /> Sign</label>
         <label class="md" title={why || "Only you and the recipients can read this"}><input type="checkbox" bind:checked={encrypt} disabled={!!why && !encrypt} /> Encrypt</label>
       {/if}
-      <span class="muted hint">{savedAt ? `Draft saved at ${savedAt}` : "Ctrl+Enter to send"}</span>
+      <span class="muted hint">{savedAtLabel ? `Draft saved at ${savedAtLabel}` : "Ctrl+Enter to send"}</span>
       <button class="x" title="Discard" onclick={discard}><Trash2 size={16} /></button>
     </footer>
   </div>

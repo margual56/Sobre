@@ -20,18 +20,15 @@ use crate::{
     trust::{self, blocklist},
 };
 
-/// Messages fetched per folder on first sync; older ones load on demand.
 const INITIAL_WINDOW: usize = 500;
 const OLDER_PAGE: usize = 200;
-/// Bodies up to this size are fetched ahead of time.
 const PREFETCH_MAX: u32 = 256 * 1024;
 const HEADER_CHUNK: usize = 100;
 const BODY_CHUNK: usize = 10;
-/// Limits the length of the FETCH command when the UIDs are not consecutive.
+// Scattered UIDs make long FETCH commands.
 const FLAG_CHUNK: usize = 500;
 
 pub fn start(state: &Arc<AppState>, account_id: i64) {
-    // The demo account does not exist anywhere.
     if state.is_demo() {
         return;
     }
@@ -76,7 +73,6 @@ async fn run_account(state: Arc<AppState>, account_id: i64, mut rx: UnboundedRec
                 status(&state, account_id, "error", format!("{e:#}"));
             }
         }
-        // Wait before reconnecting, but wake at once if the user asks.
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(backoff)) => backoff = (backoff * 2).min(300),
             cmd = rx.recv() => match cmd {
@@ -93,7 +89,6 @@ enum Wake {
     Cmd(SyncCmd),
 }
 
-/// Sit in IDLE (or sleep, on servers without it) until something happens.
 async fn wait(conn: Conn, rx: &mut UnboundedReceiver<SyncCmd>) -> Result<(Conn, Wake)> {
     if !conn.can_idle {
         let wake = tokio::select! {
@@ -277,7 +272,6 @@ async fn fetch_headers(
     Ok(arrived)
 }
 
-/// Bring one folder up to date: removals, new arrivals and flag changes.
 async fn sync_folder(
     state: &Arc<AppState>,
     account: &Account,
@@ -287,7 +281,6 @@ async fn sync_folder(
 ) -> Result<()> {
     let mailbox = match conn.session.select(&folder.name).await {
         Ok(m) => m,
-        // A folder that cannot be opened is skipped, not fatal.
         Err(async_imap::error::Error::No(_)) | Err(async_imap::error::Error::Bad(_)) => {
             return Ok(())
         }
@@ -295,7 +288,6 @@ async fn sync_folder(
     };
     let validity = mailbox.uid_validity.map(i64::from);
     if folder.uidvalidity.is_some() && folder.uidvalidity != validity {
-        // UIDs were renumbered; nothing we hold can be matched to the server.
         state.with_db(|c| store::clear_downloaded(c, folder.id))?;
     }
     if let Some(v) = validity {
@@ -323,9 +315,7 @@ async fn sync_folder(
         .filter(|uid| server.contains(uid))
         .collect();
     let first_sync = held.is_empty();
-    // Usually only newer messages are missing. A message archived on Gmail keeps
-    // its old UID in "All Mail", so there we also look between the ones we have.
-    // "Load older" fetches anything before the oldest.
+    // Archived Gmail messages keep their old UID, so they also turn up between held ones.
     let floor = if query == "ALL" {
         held.iter().max()
     } else {
@@ -421,7 +411,6 @@ async fn load_older(
     Ok(())
 }
 
-/// Store a freshly fetched body and everything derived from it.
 pub fn process_body(state: &Arc<AppState>, account: &Account, id: i64, raw: &[u8]) -> Result<()> {
     let summary = parse::parse(raw)
         .map(|m| parse::summary(&m))
@@ -432,7 +421,6 @@ pub fn process_body(state: &Arc<AppState>, account: &Account, id: i64, raw: &[u8
     Ok(())
 }
 
-/// Check authenticity off the sync path; DNS can be slow.
 pub fn spawn_verify(state: Arc<AppState>, account: Account, id: i64, raw: Vec<u8>) {
     tokio::spawn(async move {
         match state.with_db(|c| store::message(c, id)) {
@@ -458,7 +446,6 @@ pub fn spawn_verify(state: Arc<AppState>, account: Account, id: i64, raw: Vec<u8
         }
         state.emit(Event::MessageUpdated { id });
 
-        // Optional: forged mail goes straight to Junk.
         let auto = state
             .with_db(|c| db::get_setting(c, "auto_junk_failed"))
             .ok()
@@ -510,12 +497,10 @@ async fn backfill_bodies(
     Ok(())
 }
 
-/// A message as the user reads it, downloaded if needed and without PGP layers.
 pub async fn read_message(state: &Arc<AppState>, message_id: i64) -> Result<Arc<pgp::Opened>> {
     pgp::readable(state, fetch_body_now(state, message_id).await?).await
 }
 
-/// Fetch one body right now, on its own connection, because the user opened it.
 pub async fn fetch_body_now(state: &Arc<AppState>, message_id: i64) -> Result<Vec<u8>> {
     if let Some(raw) = state.with_db(|c| store::body(c, message_id))? {
         return Ok(raw);

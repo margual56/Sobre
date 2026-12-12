@@ -11,10 +11,8 @@
   let images = $state(false);
 
   const detail = $derived(app.detail);
-  // Mail you sent never went through inbound checks; there is no verdict to show.
   const outgoing = $derived(detail?.row.folder_role === "sent" || detail?.row.folder_role === "drafts");
 
-  // A different message starts from its own defaults.
   let shownId = -1;
   $effect(() => {
     if (detail && detail.row.id !== shownId) {

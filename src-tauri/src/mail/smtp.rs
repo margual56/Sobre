@@ -15,7 +15,7 @@ use serde::Deserialize;
 use crate::{
     accounts::Login,
     db::{key, store::Account},
-    pgp::{Gpg, Protection},
+    pgp::{Gpg, Protection, Recipient},
     render,
 };
 
@@ -29,20 +29,16 @@ pub struct Draft {
     pub bcc: Vec<String>,
     pub subject: String,
     pub body: String,
-    /// Also send an HTML rendering of the body, treating it as markdown.
     #[serde(default)]
     pub markdown: bool,
     #[serde(default)]
     pub in_reply_to: Option<String>,
     #[serde(default)]
     pub references: Option<String>,
-    /// Paths of files to attach.
     #[serde(default)]
     pub attachments: Vec<String>,
-    /// The message being answered, to flag it afterwards.
     #[serde(default)]
     pub reply_to_id: Option<i64>,
-    /// The saved version this replaces, removed once it is saved again or sent.
     #[serde(default)]
     pub draft_id: Option<String>,
     #[serde(default)]
@@ -51,7 +47,6 @@ pub struct Draft {
     pub encrypt: bool,
 }
 
-/// Marks a saved draft that is to be sent as markdown.
 pub const FORMAT_HEADER: &str = "X-Sobre-Format";
 pub const SIGN_HEADER: &str = "X-Sobre-Sign";
 pub const ENCRYPT_HEADER: &str = "X-Sobre-Encrypt";
@@ -103,7 +98,6 @@ pub fn build(account: &Account, draft: &Draft) -> Result<Message> {
     build_protected(account, draft, &Gpg::default(), &Protection::default())
 }
 
-/// Build a message and sign or encrypt its content as asked.
 pub fn build_protected(
     account: &Account,
     draft: &Draft,
@@ -124,9 +118,6 @@ pub fn build_protected(
     Ok(builder.multipart(content)?)
 }
 
-/// Build a message to keep in the drafts folder. Unlike `build` it needs no
-/// recipients, skips addresses that are not valid yet and keeps Bcc. Drafts are
-/// encrypted to the user's own key, and signed only when they are sent.
 pub fn build_draft(
     account: &Account,
     draft: &Draft,
@@ -155,10 +146,7 @@ pub fn build_draft(
     }
     let protection = Protection {
         sign_with: None,
-        encrypt_to: own_key
-            .map(|k| (k.to_string(), false))
-            .into_iter()
-            .collect(),
+        encrypt_to: own_key.map(Recipient::visible).into_iter().collect(),
     };
     let content = gpg.protect(content(draft, false)?, &protection)?;
     Ok(builder.multipart(content)?)
@@ -199,7 +187,7 @@ fn headers(account: &Account, draft: &Draft) -> Result<MessageBuilder> {
     let mut builder = Message::builder()
         .from(Mailbox::new(name, from_addr))
         .subject(draft.subject.trim())
-        // A random id on the account's domain; the default would leak the machine's hostname.
+        // The default would leak the hostname.
         .message_id(Some(format!(
             "<{}@{domain}>",
             key::to_hex(&key::random_bytes::<16>())
@@ -220,8 +208,7 @@ fn headers(account: &Account, draft: &Draft) -> Result<MessageBuilder> {
     Ok(builder)
 }
 
-/// Text in quoted-printable, which keeps trailing spaces and long lines intact.
-/// Signatures would not survive a server that changes either.
+// Other encodings let servers rewrap lines or trim spaces, which breaks signatures.
 fn text_part(kind: ContentType, text: String) -> SinglePart {
     SinglePart::builder()
         .header(kind)
@@ -229,7 +216,6 @@ fn text_part(kind: ContentType, text: String) -> SinglePart {
         .body(text)
 }
 
-/// The text and attachments of a message.
 fn content(draft: &Draft, markdown: bool) -> Result<MultiPart> {
     let text = if markdown {
         let html = ammonia::clean(&render::markdown_to_html(&draft.body));

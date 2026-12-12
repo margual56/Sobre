@@ -33,7 +33,7 @@
         clientId = client.client_id;
         clientSecret = client.client_secret;
         clientSaved = client.client_id !== "";
-        // Browser sign-in needs a Google Cloud project, so offer the app password first.
+        // Browser sign-in needs a Google Cloud project.
         usePassword = config.oauth_provider === "google" && !clientSaved;
       }
     } catch (e) {
@@ -52,7 +52,6 @@
     }
   }
 
-  // The backend announces the switch and the app reloads itself around it.
   const openDemo = () => attemptHere(api.enterDemo);
   const openAppPasswords = () => attemptHere(() => api.openLink("https://myaccount.google.com/apppasswords"));
 

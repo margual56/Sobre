@@ -8,8 +8,7 @@ use serde::Serialize;
 
 const ICON: &[u8] = include_bytes!("../icons/128x128@2x.png");
 
-/// Where an installed copy lives, following the XDG conventions.
-/// `install.sh` writes the same files, so change both together.
+// `install.sh` writes the same files, so change both together.
 pub struct Places {
     pub program: PathBuf,
     pub desktop_entry: PathBuf,
@@ -40,7 +39,6 @@ impl Places {
     }
 }
 
-/// Quote a path for the Exec line of a desktop entry.
 fn exec_quote(path: &Path) -> String {
     let mut out = String::from("\"");
     for c in path.to_string_lossy().chars() {
@@ -79,7 +77,6 @@ fn write_atomically(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     Ok(())
 }
 
-/// Copy the AppImage at `source` into place and register it with the desktop.
 pub fn install(source: &Path, places: &Places) -> Result<()> {
     if source != places.program {
         let dir = places
@@ -101,7 +98,6 @@ pub fn install(source: &Path, places: &Places) -> Result<()> {
     Ok(())
 }
 
-/// Remove what `install` added. Mail and settings are left alone.
 pub fn uninstall(places: &Places) -> Result<()> {
     for path in [&places.desktop_entry, &places.icon, &places.program] {
         match std::fs::remove_file(path) {
@@ -113,7 +109,6 @@ pub fn uninstall(places: &Places) -> Result<()> {
     Ok(())
 }
 
-/// Tell the desktop its menus changed. Each tool is optional.
 pub fn refresh_menus(places: &Places) {
     let run = |program: &str, args: &[&std::ffi::OsStr]| {
         std::process::Command::new(program)
@@ -137,10 +132,8 @@ pub fn refresh_menus(places: &Places) {
 
 #[derive(Serialize)]
 pub struct InstallStatus {
-    /// Only an AppImage copy can install itself.
     pub available: bool,
     pub installed: bool,
-    /// This process is the installed copy.
     pub running_installed: bool,
     pub program: String,
 }
@@ -194,14 +187,12 @@ mod tests {
         assert!(std::fs::read(&places.icon).unwrap().starts_with(b"\x89PNG"));
         let entry = std::fs::read_to_string(&places.desktop_entry).unwrap();
         assert!(entry.contains("Name=Sobre\n") && entry.contains("Icon=sobre\n"));
-        // A space and a dollar sign in the path survive the Exec quoting.
         assert!(entry.contains(&format!(
             "Exec=\"{}\"\n",
             places.program.display().to_string().replace('$', "\\\\$")
         )));
         assert!(source.exists());
 
-        // Installing again from the installed copy is harmless.
         install(&places.program, &places).unwrap();
         assert_eq!(std::fs::read(&places.program).unwrap(), b"\x7fELFprogram");
 

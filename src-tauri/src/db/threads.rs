@@ -3,22 +3,17 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 use super::key;
 
-/// Long reference lists only repeat ancestors that are already linked.
 const MAX_REFERENCES: usize = 50;
 
-/// Message-IDs in a header value, without the angle brackets.
-pub fn ids(text: &str) -> impl Iterator<Item = &str> {
+pub fn message_ids(text: &str) -> impl Iterator<Item = &str> {
     text.split(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | ','))
         .filter(|id| id.contains('@'))
 }
 
-/// A random number that JavaScript can hold exactly.
 fn new_thread() -> i64 {
     i64::from_be_bytes(key::random_bytes::<8>()) & ((1 << 52) - 1)
 }
 
-/// Find the conversation of a message from its Message-ID, In-Reply-To and
-/// References headers. Conversations that turn out to be the same are merged.
 pub fn assign(
     conn: &Connection,
     account_id: i64,
@@ -26,12 +21,14 @@ pub fn assign(
     in_reply_to: Option<&str>,
     references: Option<&str>,
 ) -> Result<i64> {
-    let references: Vec<&str> = references.map(|r| ids(r).collect()).unwrap_or_default();
+    let references: Vec<&str> = references
+        .map(|r| message_ids(r).collect())
+        .unwrap_or_default();
     let recent = references.len().saturating_sub(MAX_REFERENCES);
     let mut linked: Vec<&str> = message_id
         .into_iter()
         .chain(in_reply_to)
-        .flat_map(ids)
+        .flat_map(message_ids)
         .chain(references[recent..].iter().copied())
         .collect();
     linked.sort_unstable();
@@ -69,7 +66,6 @@ pub fn assign(
     Ok(thread)
 }
 
-/// Sort messages stored by older versions into conversations.
 pub fn assign_missing(conn: &Connection) -> Result<()> {
     type Links = (i64, i64, Option<String>, Option<String>, Option<String>);
     let todo: Vec<Links> = conn

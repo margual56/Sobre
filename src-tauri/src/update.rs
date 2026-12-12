@@ -42,7 +42,6 @@ struct Asset {
     digest: Option<String>,
 }
 
-/// The AppImage file this process was started from, if any.
 pub fn running_appimage() -> Option<PathBuf> {
     let path = PathBuf::from(std::env::var_os("APPIMAGE").filter(|v| !v.is_empty())?);
     path.is_file().then_some(path)
@@ -63,7 +62,6 @@ pub fn is_newer(candidate: &str, installed: &str) -> bool {
     }
 }
 
-/// Pick the AppImage out of a GitHub "latest release" document.
 pub fn pick_update(release_json: &[u8], installed: &str) -> Result<Option<UpdateInfo>> {
     let release: Release =
         serde_json::from_slice(release_json).context("reading the release list")?;
@@ -121,8 +119,6 @@ fn staging_path(target: &Path) -> Result<PathBuf> {
     Ok(dir.join(format!(".{name}.update")))
 }
 
-/// Check a downloaded file and move it over `target`. The running program is
-/// not disturbed: it keeps the old file open until it exits.
 pub fn put_in_place(
     staged: &Path,
     target: &Path,
@@ -156,7 +152,6 @@ pub fn put_in_place(
     Ok(())
 }
 
-/// Download the release and replace the AppImage at `target` with it.
 pub async fn install(
     info: &UpdateInfo,
     target: &Path,
@@ -164,7 +159,6 @@ pub async fn install(
 ) -> Result<()> {
     let staged = staging_path(target)?;
     let result = async {
-        // GitHub redirects downloads to its file servers.
         let client = reqwest::Client::builder()
             .https_only(true)
             .redirect(reqwest::redirect::Policy::limited(5))
@@ -236,7 +230,6 @@ mod tests {
         assert!(info.url.ends_with(".AppImage"));
         assert_eq!(info.sha256.as_deref(), Some("abcd"));
         assert!(pick_update(RELEASE.as_bytes(), "0.3.0").unwrap().is_none());
-        // A download link pointing anywhere else is ignored.
         let elsewhere = RELEASE.replace(
             "github.com/margual56/Sobre/releases/download/v0.3.0/Sobre_0.3.0_amd64.AppImage",
             "evil.example/x.AppImage",

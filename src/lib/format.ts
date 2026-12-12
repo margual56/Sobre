@@ -30,7 +30,6 @@ export function initials(name: string, addr: string): string {
   return ((words[0]?.[0] ?? "?") + (words.length > 1 && name.trim() ? words[1][0] : "")).toUpperCase();
 }
 
-/** A stable hue per sender, so the same person always gets the same colour. */
 export function hueFor(text: string): number {
   let h = 0;
   for (let i = 0; i < text.length; i++) h = (h * 31 + text.charCodeAt(i)) >>> 0;

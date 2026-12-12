@@ -22,12 +22,11 @@ fn apply_key(conn: &Connection, pragma: &str, key: &DbKey) -> Result<()> {
     Ok(())
 }
 
-/// Open (or create) the database with `key`. A wrong key is an error.
 pub fn open(data_dir: &Path, key: &DbKey) -> Result<Connection> {
     std::fs::create_dir_all(data_dir)?;
     let conn = Connection::open(db_path(data_dir)).context("opening the database file")?;
     apply_key(&conn, "key", key)?;
-    // The first real read is what proves the key.
+    // The key is only checked on the first real read.
     if conn
         .query_row("SELECT count(*) FROM sqlite_master", [], |r| {
             r.get::<_, i64>(0)
@@ -70,7 +69,6 @@ pub fn temporary() -> (Connection, std::path::PathBuf) {
     (conn, dir)
 }
 
-/// Add a column that databases from older versions do not have yet.
 fn add_column(conn: &Connection, table: &str, name: &str, definition: &str) -> Result<()> {
     let exists: bool = conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",

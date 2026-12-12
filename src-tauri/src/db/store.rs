@@ -5,8 +5,7 @@ use serde::{Deserialize, Serialize};
 use super::{now, threads};
 use crate::mail::parse::{Contact, Envelope, Summary};
 
-/// Messages that exist only here, such as a draft waiting to be uploaded, are
-/// numbered from this value so that they never collide with the server's UIDs.
+// Drafts not uploaded yet count up from here, clear of real UIDs.
 const LOCAL_UID: u32 = 0xF000_0000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -178,7 +177,6 @@ pub fn folder_by_role(conn: &Connection, account_id: i64, role: &str) -> Result<
         .optional()?)
 }
 
-/// Make the stored folder list match the server's.
 pub fn sync_folders(conn: &Connection, account_id: i64, server: &[(String, String)]) -> Result<()> {
     for (name, role) in server {
         conn.execute(
@@ -206,7 +204,6 @@ pub fn clear_folder(conn: &Connection, folder_id: i64) -> Result<()> {
     Ok(())
 }
 
-/// Forget what was downloaded for a folder, but keep messages that exist only here.
 pub fn clear_downloaded(conn: &Connection, folder_id: i64) -> Result<()> {
     let downloaded: Vec<i64> = downloaded_uids(conn, folder_id)?
         .into_iter()
@@ -223,7 +220,6 @@ pub fn next_local_uid(conn: &Connection, folder_id: i64) -> Result<u32> {
     )?)
 }
 
-/// Find messages by Message-ID in the folder of an account with this role.
 pub fn find_by_message_id(
     conn: &Connection,
     account_id: i64,
@@ -243,8 +239,7 @@ pub fn find_by_message_id(
     Ok(rows)
 }
 
-/// Give a local draft the UID it got on the server. Without one, or before the
-/// folder's first sync, drop it and let the sync download it.
+// Before the folder's first sync a known UID would hide older drafts from it.
 pub fn draft_uploaded(
     conn: &Connection,
     account_id: i64,
@@ -294,9 +289,7 @@ pub struct MessageRow {
     pub preview: String,
     pub auth_verdict: Option<String>,
     pub thread: i64,
-    /// Messages in the conversation, counting each one once.
     pub thread_count: i64,
-    /// Unread messages of the conversation in this folder.
     pub thread_unread: i64,
 }
 
@@ -347,7 +340,6 @@ pub struct ListQuery {
     pub role: Option<String>,
     #[serde(default)]
     pub search: Option<String>,
-    /// Show only the newest message of each conversation. Drafts are always listed.
     #[serde(default)]
     pub conversations: bool,
     #[serde(default)]
@@ -356,7 +348,6 @@ pub struct ListQuery {
     pub limit: Option<u32>,
 }
 
-/// Turn free text into an FTS5 query: every word must match, as a prefix.
 pub fn fts_query(text: &str) -> Option<String> {
     let terms: Vec<String> = text
         .split(|c: char| !c.is_alphanumeric() && c != '@' && c != '.' && c != '-' && c != '_')
@@ -411,8 +402,6 @@ pub fn message(conn: &Connection, id: i64) -> Result<Option<MessageRow>> {
         .optional()?)
 }
 
-/// The conversation around a message, oldest first. Copies of one message in
-/// several folders are listed once, preferring the folder being read.
 pub fn conversation(conn: &Connection, id: i64) -> Result<Vec<MessageRow>> {
     let Some(opened) = message(conn, id)? else {
         return Ok(Vec::new());
@@ -440,7 +429,6 @@ pub fn conversation(conn: &Connection, id: i64) -> Result<Vec<MessageRow>> {
     Ok(out.into_iter().map(|(row, _)| row).collect())
 }
 
-/// The messages of a conversation that are in the same folder as `id`.
 pub fn conversation_in_folder(conn: &Connection, id: i64) -> Result<Vec<i64>> {
     let mut stmt = conn.prepare(
         "SELECT o.id FROM messages m JOIN folders f ON f.id = m.folder_id JOIN messages o
@@ -579,7 +567,6 @@ pub fn store_body(conn: &Connection, id: i64, raw: &[u8], summary: &Summary) -> 
         "UPDATE messages SET preview = ?2, has_attachments = ?3 WHERE id = ?1",
         params![id, summary.preview, summary.has_attachments],
     )?;
-    // Cap what goes in the index; nobody searches for the tail of a 2 MB newsletter.
     let indexed: String = summary.text.chars().take(20_000).collect();
     conn.execute(
         "UPDATE messages_fts SET body = ?2 WHERE rowid = ?1",
@@ -596,7 +583,6 @@ pub fn body(conn: &Connection, id: i64) -> Result<Option<Vec<u8>>> {
         .optional()?)
 }
 
-/// Messages still waiting for their body, newest first: (id, uid).
 pub fn missing_bodies(
     conn: &Connection,
     folder_id: i64,
@@ -633,7 +619,6 @@ pub fn unread_count(conn: &Connection) -> Result<i64> {
     )?)
 }
 
-/// Has this address written to us before `message_id`?
 pub fn seen_sender_before(conn: &Connection, addr: &str, message_id: i64) -> Result<bool> {
     Ok(conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM messages WHERE from_addr = ?1 AND id != ?2
@@ -702,7 +687,6 @@ pub fn pending_ops(conn: &Connection, account_id: i64) -> Result<Vec<(i64, Strin
     Ok(rows)
 }
 
-/// The queued upload of a draft, with the older versions it replaces.
 pub fn queued_draft(
     conn: &Connection,
     account_id: i64,
@@ -808,10 +792,8 @@ mod tests {
         let first = add("inbox", 1, "a@x", None, None);
         add("inbox", 2, "other@x", None, None);
         add("sent", 3, "b@x", Some("<a@x>"), Some("<a@x>"));
-        // Arrives before the message it answers, so nothing links it yet.
         let last = add("inbox", 5, "d@x", Some("<c@x>"), None);
         assert_eq!(list(true).len(), 3);
-        // This one refers to both halves and joins them.
         let third = add("inbox", 4, "c@x", Some("<b@x>"), Some("<a@x> <b@x>"));
 
         assert_eq!(list(false).len(), 4);
@@ -827,7 +809,6 @@ mod tests {
         );
         assert_eq!(grouped[1].thread_count, 1);
 
-        // A copy of a message in another folder is not shown twice.
         add("sent", 6, "a@x", None, None);
         add("trash", 7, "e@x", Some("<d@x>"), None);
         let shown: Vec<i64> = conversation(&conn, last)
@@ -859,7 +840,6 @@ mod tests {
             "{plan:?}"
         );
 
-        // Rebuilding from scratch gives the same groups.
         conn.execute_batch("UPDATE messages SET thread = NULL; DELETE FROM threads;")
             .unwrap();
         threads::assign_missing(&conn).unwrap();
@@ -948,7 +928,6 @@ mod tests {
         };
         assert_eq!(find("pineap").len(), 1);
         assert_eq!(find("ana invoice").len(), 1);
-        // Junk is not searched unless that folder is open.
         assert_eq!(find("pills").len(), 0);
         assert_eq!(
             list_messages(

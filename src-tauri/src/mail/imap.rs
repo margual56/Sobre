@@ -17,7 +17,6 @@ use crate::accounts::{oauth, Login};
 
 pub type Session = async_imap::Session<TlsStream<TcpStream>>;
 
-/// System trust store, loaded once.
 pub fn tls_config() -> Arc<ClientConfig> {
     static CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
     CONFIG
@@ -45,7 +44,6 @@ impl async_imap::Authenticator for XOAuth2 {
     }
 }
 
-/// The server refused the credentials. Connection errors are reported separately.
 #[derive(Debug, thiserror::Error)]
 #[error("sign-in to {host} failed: {reason}")]
 pub struct SignInRejected {
@@ -57,7 +55,6 @@ pub struct Conn {
     pub session: Session,
     pub can_move: bool,
     pub can_idle: bool,
-    /// On Gmail, folders are labels on messages that all live in "All Mail".
     pub is_gmail: bool,
 }
 
@@ -125,10 +122,7 @@ fn role_from_name(name: &str) -> &'static str {
     }
 }
 
-/// IMAP search that lists a folder's messages.
-///
-/// Gmail has no archive folder. A message counts as archived when "All Mail" is
-/// the only place it is in, so the rest of "All Mail" is filtered out.
+// Gmail has no archive folder: archived means "All Mail" is the only place it is in.
 pub fn listing_query(is_gmail: bool, role: &str) -> &'static str {
     if is_gmail && role == "archive" {
         "X-GM-RAW \"-in:inbox -in:sent -in:drafts -in:chats has:nouserlabels\""
@@ -137,7 +131,6 @@ pub fn listing_query(is_gmail: bool, role: &str) -> &'static str {
     }
 }
 
-/// List selectable folders as (name, role).
 pub async fn list_folders(conn: &mut Conn) -> Result<Vec<(String, String)>> {
     let is_gmail = conn.is_gmail;
     let names: Vec<_> = conn
@@ -153,9 +146,7 @@ pub async fn list_folders(conn: &mut Conn) -> Result<Vec<(String, String)>> {
         for attr in name.attributes() {
             match attr {
                 NameAttribute::NoSelect => skip = true,
-                // Gmail archives by moving to "All Mail". See `listing_query`.
                 NameAttribute::All if is_gmail => role = Some("archive"),
-                // Virtual views would duplicate every message.
                 NameAttribute::All | NameAttribute::Flagged => skip = true,
                 NameAttribute::Sent => role = Some("sent"),
                 NameAttribute::Drafts => role = Some("drafts"),
@@ -178,14 +169,12 @@ pub async fn list_folders(conn: &mut Conn) -> Result<Vec<(String, String)>> {
             "inbox"
         } else {
             role.unwrap_or_else(|| match role_from_name(name.name()) {
-                // A Gmail label called "Archive" is an ordinary folder.
                 "archive" if is_gmail => "other",
                 role => role,
             })
         };
         out.push((name.name().to_string(), role.to_string()));
     }
-    // Each special role belongs to one folder; later claimants are ordinary folders.
     let mut seen = std::collections::HashSet::new();
     for (_, role) in out.iter_mut() {
         if role != "other" && !seen.insert(role.clone()) {
@@ -198,7 +187,6 @@ pub async fn list_folders(conn: &mut Conn) -> Result<Vec<(String, String)>> {
     Ok(out)
 }
 
-/// Format `uids` as an IMAP set, using ranges for consecutive numbers.
 pub fn uid_set(uids: &[u32]) -> String {
     let mut uids = uids.to_vec();
     uids.sort_unstable();
@@ -235,7 +223,6 @@ pub fn read_flags<'a>(flags: impl Iterator<Item = Flag<'a>>) -> Flags {
     out
 }
 
-/// Move messages, falling back to copy + delete on servers without MOVE.
 pub async fn move_uids(conn: &mut Conn, uids: &[u32], target: &str) -> Result<()> {
     // async-imap already quotes the folder name.
     let set = uid_set(uids);
