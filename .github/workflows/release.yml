@@ -92,26 +92,7 @@ jobs:
 
   # Runs on every push, alongside the build, so a release does not wait for it.
   test:
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install system libraries
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev build-essential
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri
-          # Keep the dependency cache even when a test fails.
-          cache-on-failure: true
-      - run: npm ci
-      - run: npm run check
-      - run: mkdir -p build && cargo test --manifest-path src-tauri/Cargo.toml --lib
+    uses: ./.github/workflows/test.yml
 
   build:
     needs: plan
