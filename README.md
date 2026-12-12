@@ -7,6 +7,14 @@ Sobre keeps your mail on your computer in an encrypted database, shows HTML
 mail without letting it run or load anything, and tells you whether a message
 really comes from who it claims.
 
+> [!WARNING]
+> **This is alpha software.** I built Sobre for myself and share it in case it
+> suits you too. Expect bugs, keep another way to reach your mail, and do not
+> use it for a business: there is no support and no guarantee that it works.
+>
+> For something further along, try [Aerion](https://github.com/hkdb/aerion), a
+> good open source client that is also light and simple.
+
 <img width="1310" height="918" alt="final_demo" src="https://github.com/user-attachments/assets/4fadc512-54a5-43b7-a3f1-8d7c99775334" />
 
 > [!IMPORTANT]
@@ -41,6 +49,24 @@ The AppImage looks for a new version when it starts and can update itself.
 Linux on x86-64 only, for now.
 
 Just curious? You can [try it without signing in](#try-it-without-signing-in).
+
+## Why another mail client
+
+I wanted a mail app that does mail well and stops there. The ones I tried were
+crowded, or did not stay in the tray. Sobre differs in what it chooses:
+
+- **Only mail.** No calendar, no contacts manager, no tasks, and none planned.
+- **Made to live in the tray.** Close the window and Sobre unloads it to free
+  memory, and keeps checking for new mail.
+- **You can see who wrote.** Messages show the sender's icon, and Sobre checks
+  for itself whether the sender is genuine.
+- **Private by default.** Everything it stores is encrypted, remote images stay
+  hidden until you allow them, and there is no Sobre account or server.
+- **Recent mail first.** It keeps the last two months at hand and asks the
+  server for older mail only when you search.
+
+If you need a calendar, shared address books, or Windows or macOS, Sobre is the
+wrong choice.
 
 ## What it does
 
@@ -170,7 +196,7 @@ Cloudflare's over TLS ([`state.rs`](src-tauri/src/state.rs)).
 | Mail cannot be used to reach your local network | Anything fetched because a message asked for it must resolve to a public address, and the checked address is pinned for the request. Redirects are followed by hand so each hop is checked. | `is_public` and `client_for` in [`net.rs`](src-tauri/src/net.rs), with tests |
 | Links cannot open on their own | The window refuses to navigate anywhere a message points; the link is handed to the interface, which shows the real destination and waits for you. Links whose text names another site are flagged. | `allow_navigation` in [`lib.rs`](src-tauri/src/lib.rs); `find_deceptive_links` in [`render/sanitize.rs`](src-tauri/src/render/sanitize.rs) |
 | A sender cannot fake its own verification | Signatures are verified locally with [mail-auth](https://github.com/stalwartlabs/mail-auth) (DKIM, [RFC 6376](https://www.rfc-editor.org/rfc/rfc6376)) and compared with the From domain and its published policy (DMARC, [RFC 7489](https://www.rfc-editor.org/rfc/rfc7489)). An `Authentication-Results` header ([RFC 8601](https://www.rfc-editor.org/rfc/rfc8601)) is believed only when it is the topmost one and was written by your own provider. | `verify`, `decide` and `authserv_is_trusted` in [`trust/auth.rs`](src-tauri/src/trust/auth.rs), with tests; lookalike checks in [`trust/heuristics.rs`](src-tauri/src/trust/heuristics.rs) |
-| Your mail is encrypted on disk | One [SQLCipher](https://www.zetetic.net/sqlcipher/design/) database (AES-256, every page authenticated) holds everything, search index included. In passphrase mode the key comes from Argon2id ([RFC 9106](https://www.rfc-editor.org/rfc/rfc9106); 64 MiB, 3 passes) and is never stored. The window keeps no cache or storage on disk. | [`db/mod.rs`](src-tauri/src/db/mod.rs), [`db/key.rs`](src-tauri/src/db/key.rs); the test `file_is_encrypted_and_wrong_key_fails`; `incognito` in [`lib.rs`](src-tauri/src/lib.rs) |
+| Your mail is encrypted on disk | One [SQLCipher](https://www.zetetic.net/sqlcipher/design/) database (AES-256, every page authenticated) holds everything, search index included. In passphrase mode the key comes from Argon2id ([RFC 9106](https://www.rfc-editor.org/rfc/rfc9106); 64 MiB, 3 passes) and is never stored. The window keeps no cache or storage on disk. | [`db/mod.rs`](src-tauri/src/db/mod.rs), [`db/key.rs`](src-tauri/src/db/key.rs); the test `file_is_encrypted_and_wrong_key_fails`; `incognito` in [`window.rs`](src-tauri/src/window.rs) |
 | A PGP message shows only what was protected | Only the signed part of a signed message is shown, and encrypted data that was altered is refused. A signature counts for the sender only if the key carries the From address. | `open`, `decrypt` and `signature` in [`pgp.rs`](src-tauri/src/pgp.rs), with tests |
 | An update cannot swap in something else | The download must come from this repository's releases and match the size and SHA-256 GitHub publishes for it, or the old file is left alone. It is not signed by me, so this rests on GitHub and HTTPS. | `pick_update` and `put_in_place` in [`update.rs`](src-tauri/src/update.rs), with tests |
 | What you download is built from this source | Releases are built by GitHub Actions from the tagged commit. The builds are not reproducible, so this is as trustworthy as the workflow file and GitHub. | [`.github/workflows/release.yml`](.github/workflows/release.yml) |
