@@ -569,6 +569,24 @@ pub fn sync_now(state: Shared) -> Cmd<()> {
 }
 
 #[tauri::command]
+pub fn stuck_changes(state: Shared) -> Cmd<Vec<ops::Stuck>> {
+    fail(state.with_db(ops::stuck))
+}
+
+#[tauri::command]
+pub fn retry_change(state: Shared, id: i64) -> Cmd<()> {
+    if let Some(account_id) = fail(state.with_db(|c| store::retry_op(c, id)))? {
+        state.poke(account_id);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn dismiss_change(state: Shared, id: i64) -> Cmd<()> {
+    fail(state.with_db(|c| store::finish_op(c, id)))
+}
+
+#[tauri::command]
 pub async fn search_server(
     state: Shared<'_>,
     account_id: Option<i64>,

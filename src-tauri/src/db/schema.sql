@@ -92,6 +92,7 @@ CREATE TABLE IF NOT EXISTS pending_ops (
     payload    TEXT NOT NULL,                -- JSON-encoded mail::ops::Op
     attempts   INTEGER NOT NULL DEFAULT 0,
     last_error TEXT,
+    stuck      INTEGER NOT NULL DEFAULT 0,   -- waits for the user to retry or dismiss it
     created_at INTEGER NOT NULL
 );
 

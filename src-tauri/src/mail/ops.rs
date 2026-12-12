@@ -6,10 +6,13 @@ use futures::TryStreamExt;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
-use super::imap::{self, Conn};
+use super::{
+    imap::{self, Conn},
+    parse,
+};
 use crate::{
     db::store::{self, Account},
-    state::{AppState, SyncCmd},
+    state::{AppState, Event, SyncCmd},
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -42,6 +45,66 @@ pub enum Op {
     DiscardDraft {
         message_ids: Vec<String>,
     },
+}
+
+const MAX_ATTEMPTS: i64 = 6;
+
+#[derive(Debug, Serialize)]
+pub struct Stuck {
+    id: i64,
+    account: String,
+    what: String,
+    error: String,
+}
+
+pub fn stuck(conn: &Connection) -> Result<Vec<Stuck>> {
+    Ok(store::stuck_ops(conn)?
+        .into_iter()
+        .filter_map(|op| {
+            Some(Stuck {
+                id: op.id,
+                account: op.account,
+                what: describe(&serde_json::from_str(&op.payload).ok()?),
+                error: op.error,
+            })
+        })
+        .collect())
+}
+
+fn raw_envelope(raw: &str) -> Option<parse::Envelope> {
+    let bytes = STANDARD.decode(raw).ok()?;
+    Some(parse::envelope(&parse::parse(&bytes)?))
+}
+
+fn describe(op: &Op) -> String {
+    let messages = |uids: &[u32]| match uids.len() {
+        1 => "a message".to_string(),
+        n => format!("{n} messages"),
+    };
+    let subject = |raw: &str| {
+        raw_envelope(raw)
+            .map(|e| e.subject)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "(no subject)".into())
+    };
+    match op {
+        Op::Flag { folder, uids, .. } => format!("Marking {} in {folder}", messages(uids)),
+        Op::Move {
+            folder,
+            uids,
+            to_role,
+        } => {
+            let to = match to_role.as_str() {
+                "junk" => "spam",
+                role => role,
+            };
+            format!("Moving {} from {folder} to {to}", messages(uids))
+        }
+        Op::Expunge { folder, uids } => format!("Deleting {} from {folder}", messages(uids)),
+        Op::Append { role, raw } => format!("Saving “{}” in {role}", subject(raw)),
+        Op::SaveDraft { raw, .. } => format!("Uploading the draft “{}”", subject(raw)),
+        Op::DiscardDraft { .. } => "Deleting a draft".into(),
+    }
 }
 
 pub fn enqueue(state: &AppState, account_id: i64, op: &Op) -> Result<()> {
@@ -140,6 +203,14 @@ async fn apply(
             let bytes = STANDARD
                 .decode(raw)
                 .map_err(|e| async_imap::error::Error::No(e.to_string()))?;
+            // A retry after a lost connection must not upload it twice.
+            conn.session.select(&target).await?;
+            let id = raw_envelope(raw).and_then(|e| e.message_id);
+            if let Some(id) = id {
+                if !find_message(conn, &id).await?.is_empty() {
+                    return Ok(());
+                }
+            }
             conn.session
                 .append(&target, Some("(\\Seen)"), None, bytes)
                 .await?;
@@ -153,7 +224,6 @@ async fn apply(
             let bytes = STANDARD
                 .decode(raw)
                 .map_err(|e| async_imap::error::Error::No(e.to_string()))?;
-            // A retry after a lost connection must not upload it twice.
             conn.session.select(&target).await?;
             let mut uid = find_message(conn, message_id).await?.first().copied();
             if uid.is_none() {
@@ -238,16 +308,18 @@ pub async fn run_pending(state: &AppState, account: &Account, conn: &mut Conn) -
             Ok(()) => state.with_db(|c| store::finish_op(c, id))?,
             Err(async_imap::error::Error::No(why)) | Err(async_imap::error::Error::Bad(why)) => {
                 log::warn!("server refused a queued change: {why}");
-                state.with_db(|c| store::finish_op(c, id))?;
+                state.with_db(|c| match op {
+                    // The next sync shows the flags the server has.
+                    Op::Flag { .. } => store::finish_op(c, id),
+                    _ => store::fail_op(c, id, &why, true),
+                })?;
+                state.emit(Event::MailChanged {
+                    account_id: account.id,
+                });
             }
             Err(e) => {
-                state.with_db(|c| {
-                    if attempts >= 5 {
-                        store::finish_op(c, id)
-                    } else {
-                        store::fail_op(c, id, &e.to_string())
-                    }
-                })?;
+                let stuck = attempts + 1 >= MAX_ATTEMPTS;
+                state.with_db(|c| store::fail_op(c, id, &e.to_string(), stuck))?;
                 return Err(e.into());
             }
         }
@@ -257,6 +329,7 @@ pub async fn run_pending(state: &AppState, account: &Account, conn: &mut Conn) -
 
 #[cfg(test)]
 mod tests {
+    use super::super::fake_server::{Client, FakeServer};
     use super::*;
 
     #[test]
@@ -291,5 +364,77 @@ mod tests {
             let json = serde_json::to_string(&op).unwrap();
             assert_eq!(serde_json::from_str::<Op>(&json).unwrap(), op);
         }
+    }
+
+    fn stuck_now(client: &Client) -> Vec<Stuck> {
+        client.state.with_db(stuck).unwrap()
+    }
+
+    #[tokio::test]
+    async fn refused_changes_wait_for_the_user() {
+        let server = FakeServer::start().await;
+        server.deliver("kept");
+        let client = Client::new(&server);
+        client.sync().await;
+
+        server.contents().refuse = Some("UID MOVE");
+        let id = client.list("inbox")[0].id;
+        crate::actions::move_messages(&client.state, &[id], "archive").unwrap();
+        assert!(client.subjects("inbox").is_empty());
+        client
+            .until("the message to come back", || {
+                client.subjects("inbox") == ["kept"]
+            })
+            .await;
+        assert_eq!(
+            stuck_now(&client)[0].what,
+            "Moving a message from INBOX to archive"
+        );
+
+        server.contents().refuse = None;
+        let failed = stuck_now(&client)[0].id;
+        let account = client
+            .state
+            .with_db(|c| store::retry_op(c, failed))
+            .unwrap();
+        assert_eq!(account, Some(client.account.id));
+        client.state.poke(client.account.id);
+        client
+            .until("the move", || client.subjects("archive") == ["kept"])
+            .await;
+        assert!(stuck_now(&client).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_sent_copy_survives_lost_connections() {
+        let server = FakeServer::start().await;
+        let client = Client::new(&server);
+        client.sync().await;
+
+        server.contents().hang_up_on = Some("APPEND");
+        let copy = append_op("sent", b"Message-ID: <copy@x>\r\nSubject: hi\r\n\r\nbody");
+        enqueue(&client.state, client.account.id, &copy).unwrap();
+        client
+            .until("every attempt", || {
+                client.state.poke(client.account.id);
+                !stuck_now(&client).is_empty()
+            })
+            .await;
+        let failed = stuck_now(&client);
+        assert_eq!(failed[0].what, "Saving “hi” in sent");
+        assert_eq!(server.contents().count("APPEND"), MAX_ATTEMPTS as usize);
+
+        server.contents().hang_up_on = None;
+        for _ in 0..2 {
+            client
+                .state
+                .with_db(|c| store::push_op(c, client.account.id, &serde_json::to_string(&copy)?))
+                .unwrap();
+        }
+        client.state.poke(client.account.id);
+        client
+            .until("the copy", || client.subjects("sent") == ["hi"])
+            .await;
+        assert_eq!(server.contents().mailbox("Sent").messages.len(), 1);
     }
 }

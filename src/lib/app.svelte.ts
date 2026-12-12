@@ -1,5 +1,5 @@
 import { listen } from "@tauri-apps/api/event";
-import { api, type Theme, type Account, type BackendEvent, type Folder, type KeyMode, type MessageDetail, type MessageRow, type ServerMatches, type Stage } from "./api";
+import { api, type Theme, type Account, type BackendEvent, type Folder, type KeyMode, type MessageDetail, type MessageRow, type ServerMatches, type Stage, type StuckChange } from "./api";
 import { errorText } from "./format";
 import { domainOf } from "./services";
 
@@ -45,6 +45,7 @@ export const app = $state({
   serverMatches: null as ServerMatches | null,
   searchingServer: false,
   sync: {} as Record<number, { state: string; detail: string }>,
+  stuck: [] as StuckChange[],
   toast: "",
   compose: null as ComposeInit | null,
   dialog: null as null | "settings" | "account" | "stats",
@@ -122,10 +123,15 @@ export async function refreshStatus() {
   }
 }
 
+async function refreshLists() {
+  app.folders = await api.folders();
+  app.stuck = await api.stuckChanges();
+  await loadMessages();
+}
+
 export async function loadEverything() {
   app.accounts = await api.accounts();
-  app.folders = await api.folders();
-  await loadMessages();
+  await refreshLists();
   if (app.accounts.length === 0 && app.dialog === null) app.dialog = "account";
 }
 
@@ -380,10 +386,7 @@ function scheduleReload() {
   clearTimeout(reloadTimer);
   reloadTimer = setTimeout(async () => {
     if (app.stage !== "ready") return;
-    await attempt(async () => {
-      app.folders = await api.folders();
-      await loadMessages();
-    });
+    await attempt(refreshLists);
   }, 250);
 }
 

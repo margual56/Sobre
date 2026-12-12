@@ -722,7 +722,8 @@ pub fn push_op(conn: &Connection, account_id: i64, payload: &str) -> Result<()> 
 
 pub fn pending_ops(conn: &Connection, account_id: i64) -> Result<Vec<(i64, String, i64)>> {
     let mut stmt = conn.prepare(
-        "SELECT id, payload, attempts FROM pending_ops WHERE account_id = ?1 ORDER BY id",
+        "SELECT id, payload, attempts FROM pending_ops
+         WHERE account_id = ?1 AND NOT stuck ORDER BY id",
     )?;
     let rows = stmt
         .query_map([account_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
@@ -754,12 +755,49 @@ pub fn finish_op(conn: &Connection, id: i64) -> Result<()> {
     Ok(())
 }
 
-pub fn fail_op(conn: &Connection, id: i64, error: &str) -> Result<()> {
+pub fn fail_op(conn: &Connection, id: i64, error: &str, stuck: bool) -> Result<()> {
     conn.execute(
-        "UPDATE pending_ops SET attempts = attempts + 1, last_error = ?2 WHERE id = ?1",
-        params![id, error],
+        "UPDATE pending_ops SET attempts = attempts + 1, last_error = ?2, stuck = ?3
+         WHERE id = ?1",
+        params![id, error, stuck],
     )?;
     Ok(())
+}
+
+pub struct StuckOp {
+    pub id: i64,
+    pub account: String,
+    pub payload: String,
+    pub error: String,
+}
+
+pub fn stuck_ops(conn: &Connection) -> Result<Vec<StuckOp>> {
+    let mut stmt = conn.prepare(
+        "SELECT o.id, a.email, o.payload, coalesce(o.last_error, '') FROM pending_ops o
+         JOIN accounts a ON a.id = o.account_id WHERE o.stuck ORDER BY o.id",
+    )?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(StuckOp {
+                id: r.get(0)?,
+                account: r.get(1)?,
+                payload: r.get(2)?,
+                error: r.get(3)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(rows)
+}
+
+/// Returns the account to sync.
+pub fn retry_op(conn: &Connection, id: i64) -> Result<Option<i64>> {
+    Ok(conn
+        .query_row(
+            "UPDATE pending_ops SET stuck = 0, attempts = 0 WHERE id = ?1 RETURNING account_id",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?)
 }
 
 pub fn cached_blob(

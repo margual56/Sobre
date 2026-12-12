@@ -211,6 +211,13 @@ export interface ServerMatches {
   failed: string[];
 }
 
+export interface StuckChange {
+  id: number;
+  account: string;
+  what: string;
+  error: string;
+}
+
 export const api = {
   status: () => invoke<Status>("app_status"),
   createStore: (passphrase: string | null) => invoke<void>("create_store", { passphrase }),
@@ -249,6 +256,9 @@ export const api = {
   trustImages: (addr: string, trusted: boolean) => invoke<void>("trust_images", { addr, trusted }),
   syncNow: () => invoke<void>("sync_now"),
   searchServer: (accountId: number | null, folderId: number | null, text: string) => invoke<ServerMatches>("search_server", { accountId, folderId, text }),
+  stuckChanges: () => invoke<StuckChange[]>("stuck_changes"),
+  retryChange: (id: number) => invoke<void>("retry_change", { id }),
+  dismissChange: (id: number) => invoke<void>("dismiss_change", { id }),
   openLink: (url: string) => invoke<void>("open_link", { url }),
 
   saveAttachment: (id: number, index: number) => invoke<string | null>("save_attachment", { id, index }),

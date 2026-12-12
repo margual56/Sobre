@@ -12,6 +12,7 @@
   import Gate from "$lib/components/Gate.svelte";
   import MessageList from "$lib/components/MessageList.svelte";
   import Reader from "$lib/components/Reader.svelte";
+  import StuckChanges from "$lib/components/StuckChanges.svelte";
   import StatsDialog from "$lib/components/StatsDialog.svelte";
   import SettingsDialog from "$lib/components/SettingsDialog.svelte";
 
@@ -76,6 +77,7 @@
 {:else}
   <div class="shell" class:dragging>
     <ActionBar />
+    <StuckChanges />
     <div class="panes">
       <div class="left" style:width="{listWidth}px"><MessageList /></div>
       <!-- svelte-ignore a11y_no_static_element_interactions -->
