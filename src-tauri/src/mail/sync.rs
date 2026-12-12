@@ -15,7 +15,7 @@ use super::{
     ops, parse,
 };
 use crate::{
-    accounts::login_for,
+    accounts::{login_for, SignInRejected},
     db::{
         self,
         store::{self, Account, Folder, NewMessage},
@@ -51,6 +51,7 @@ pub fn start_all(state: &Arc<AppState>) {
 }
 
 pub fn stop(state: &AppState, account_id: i64) {
+    clear_trouble(state, account_id);
     if let Some(tx) = state.syncers.lock().unwrap().remove(&account_id) {
         tx.send(SyncCmd::Stop).ok();
     }
@@ -64,11 +65,38 @@ fn status(state: &AppState, account_id: i64, s: &str, detail: impl Into<String>)
     });
 }
 
+fn report_trouble(state: &AppState, account_id: i64, error: &anyhow::Error) {
+    let problem = format!("{error:#}");
+    let known = state
+        .troubles
+        .lock()
+        .unwrap()
+        .insert(account_id, problem.clone());
+    if known.as_ref() != Some(&problem) {
+        state.emit(Event::Trouble {
+            account_id,
+            problem: Some(problem),
+            sign_in: known.is_none() && error.is::<SignInRejected>(),
+        });
+    }
+}
+
+fn clear_trouble(state: &AppState, account_id: i64) {
+    if state.troubles.lock().unwrap().remove(&account_id).is_some() {
+        state.emit(Event::Trouble {
+            account_id,
+            problem: None,
+            sign_in: false,
+        });
+    }
+}
+
 const FIRST_RETRY: u64 = 15;
 
 async fn run_account(state: Arc<AppState>, account_id: i64, mut rx: UnboundedReceiver<SyncCmd>) {
     let mut backoff = FIRST_RETRY;
     let mut ever_synced = false;
+    let mut failed_before = false;
     loop {
         let Ok(Some(account)) = state.with_db(|c| store::account(c, account_id)) else {
             return;
@@ -77,6 +105,7 @@ async fn run_account(state: Arc<AppState>, account_id: i64, mut rx: UnboundedRec
         let ended = session(&state, &account, &mut rx, ever_synced, &mut synced).await;
         if synced {
             ever_synced = true;
+            failed_before = false;
             backoff = FIRST_RETRY;
         }
         match ended {
@@ -85,6 +114,11 @@ async fn run_account(state: Arc<AppState>, account_id: i64, mut rx: UnboundedRec
             Err(e) => {
                 log::warn!("sync for account {account_id} stopped: {e:#}");
                 status(&state, account_id, "error", format!("{e:#}"));
+                // One failure is common, for instance while the network comes back.
+                if failed_before {
+                    report_trouble(&state, account_id, &e);
+                }
+                failed_before = true;
             }
         }
         tokio::select! {
@@ -191,6 +225,7 @@ async fn session(
     ops::run_pending(state, account, &mut conn).await?;
     full_pass(state, account, &mut conn, notify).await?;
     *synced = true;
+    clear_trouble(state, account.id);
 
     loop {
         status(state, account.id, "idle", "");
@@ -787,5 +822,33 @@ mod tests {
         assert_eq!(server.contents().count("DONE"), 0);
         assert_eq!(server.contents().count("LOGIN"), 2);
         assert!(!client.saw(|e| matches!(e, Event::SyncStatus { state, .. } if state == "error")));
+    }
+
+    #[tokio::test]
+    async fn a_revoked_password_is_reported_until_it_works_again() {
+        let server = FakeServer::start().await;
+        let client = Client::new(&server);
+        client.sync().await;
+        let retry = || client.state.poke(client.account.id);
+        let troubled = || !client.state.troubles.lock().unwrap().is_empty();
+
+        server.contents().refuse = Some("LOGIN");
+        client
+            .state
+            .send_to_syncer(client.account.id, SyncCmd::Reconnect);
+        client
+            .until("the first failure", || {
+                client.saw(|e| matches!(e, Event::SyncStatus { state, .. } if state == "error"))
+            })
+            .await;
+        assert!(!troubled());
+        retry();
+        client.until("the report", troubled).await;
+        assert!(client.saw(|e| matches!(e, Event::Trouble { sign_in: true, .. })));
+
+        server.contents().refuse = None;
+        retry();
+        client.until("the all-clear", || !troubled()).await;
+        assert!(client.saw(|e| matches!(e, Event::Trouble { problem: None, .. })));
     }
 }

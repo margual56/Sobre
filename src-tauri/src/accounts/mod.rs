@@ -12,6 +12,13 @@ use crate::{
 };
 use oauth::ClientCredentials;
 
+#[derive(Debug, thiserror::Error)]
+#[error("sign-in to {host} failed: {reason}")]
+pub struct SignInRejected {
+    pub host: String,
+    pub reason: String,
+}
+
 pub enum Login {
     Password(String),
     Bearer(String),

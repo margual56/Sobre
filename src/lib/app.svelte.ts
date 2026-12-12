@@ -44,7 +44,8 @@ export const app = $state({
   listLimit: PAGE,
   serverMatches: null as ServerMatches | null,
   searchingServer: false,
-  sync: {} as Record<number, { state: string; detail: string }>,
+  sync: {} as Record<number, string>,
+  troubles: {} as Record<number, string>,
   stuck: [] as StuckChange[],
   toast: "",
   compose: null as ComposeInit | null,
@@ -131,6 +132,7 @@ async function refreshLists() {
 
 export async function loadEverything() {
   app.accounts = await api.accounts();
+  app.troubles = await api.troubles();
   await refreshLists();
   if (app.accounts.length === 0 && app.dialog === null) app.dialog = "account";
 }
@@ -405,7 +407,11 @@ export async function startListening() {
         }
         break;
       case "sync_status":
-        app.sync[payload.account_id] = { state: payload.state, detail: payload.detail };
+        app.sync[payload.account_id] = payload.state;
+        break;
+      case "trouble":
+        if (payload.problem) app.troubles[payload.account_id] = payload.problem;
+        else delete app.troubles[payload.account_id];
         break;
       case "theme_changed":
         void loadDisplay();

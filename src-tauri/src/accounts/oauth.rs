@@ -87,11 +87,12 @@ async fn token_request(
     let body = response.bytes().await?;
     if !status.is_success() {
         if let Ok(e) = serde_json::from_slice::<TokenError>(&body) {
-            bail!(
-                "sign-in was refused: {} {}",
-                e.error,
-                e.error_description.unwrap_or_default()
-            );
+            let reason = format!("{} {}", e.error, e.error_description.unwrap_or_default());
+            if e.error == "invalid_grant" {
+                let host = Url::parse(token_url)?.host_str().unwrap_or("").to_string();
+                return Err(super::SignInRejected { host, reason }.into());
+            }
+            bail!("sign-in was refused: {reason}");
         }
         bail!("token endpoint returned HTTP {status}");
     }

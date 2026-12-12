@@ -1,4 +1,7 @@
-use std::sync::{atomic::Ordering, Arc};
+use std::{
+    collections::HashMap,
+    sync::{atomic::Ordering, Arc},
+};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -219,7 +222,7 @@ async fn add_account_inner(
     .map_err(|e| {
         if matches!(login, Login::Password(_))
             && new.config.oauth_provider.as_deref() == Some("google")
-            && e.is::<imap::SignInRejected>()
+            && e.is::<accounts::SignInRejected>()
         {
             anyhow!(
                 "Google refused that password. Use a 16-letter app password, \
@@ -566,6 +569,11 @@ pub fn sync_now(state: Shared) -> Cmd<()> {
         }
     }
     Ok(())
+}
+
+#[tauri::command]
+pub fn account_troubles(state: Shared) -> HashMap<i64, String> {
+    state.troubles.lock().unwrap().clone()
 }
 
 #[tauri::command]

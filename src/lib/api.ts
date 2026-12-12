@@ -200,6 +200,7 @@ export type BackendEvent =
   | { type: "message_updated"; id: number }
   | { type: "new_mail"; account_id: number; from: string; subject: string; count: number }
   | { type: "sync_status"; account_id: number; state: string; detail: string }
+  | { type: "trouble"; account_id: number; problem: string | null }
   | { type: "sent" }
   | { type: "theme_changed" }
   | { type: "reset" }
@@ -256,6 +257,7 @@ export const api = {
   trustImages: (addr: string, trusted: boolean) => invoke<void>("trust_images", { addr, trusted }),
   syncNow: () => invoke<void>("sync_now"),
   searchServer: (accountId: number | null, folderId: number | null, text: string) => invoke<ServerMatches>("search_server", { accountId, folderId, text }),
+  troubles: () => invoke<Record<number, string>>("account_troubles"),
   stuckChanges: () => invoke<StuckChange[]>("stuck_changes"),
   retryChange: (id: number) => invoke<void>("retry_change", { id }),
   dismissChange: (id: number) => invoke<void>("dismiss_change", { id }),

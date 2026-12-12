@@ -13,7 +13,7 @@ use tokio_rustls::{
 };
 
 use super::wire::{self, Idling, Impatient, Wire};
-use crate::accounts::{oauth, Login};
+use crate::accounts::{oauth, Login, SignInRejected};
 
 pub type Session = async_imap::Session<Box<dyn Wire>>;
 
@@ -42,13 +42,6 @@ impl async_imap::Authenticator for XOAuth2 {
         // On failure the server sends a JSON challenge and expects an empty reply.
         std::mem::take(&mut self.0)
     }
-}
-
-#[derive(Debug, thiserror::Error)]
-#[error("sign-in to {host} failed: {reason}")]
-pub struct SignInRejected {
-    host: String,
-    reason: String,
 }
 
 pub struct Conn {
@@ -106,7 +99,7 @@ pub async fn connect(host: &str, port: u16, user: &str, login: &Login) -> Result
             .map_err(|(e, _)| e),
     }
     .map_err(|e| match e {
-        async_imap::error::Error::No(_) => anyhow!(SignInRejected {
+        async_imap::error::Error::No(ref why) if !is_temporary(why) => anyhow!(SignInRejected {
             host: host.to_string(),
             reason: e.to_string(),
         }),
@@ -123,6 +116,12 @@ pub async fn connect(host: &str, port: u16, user: &str, login: &Login) -> Result
         idling,
         synced_inbox: None,
     })
+}
+
+fn is_temporary(refusal: &str) -> bool {
+    ["UNAVAILABLE", "INUSE", "LIMIT", "Too many"]
+        .iter()
+        .any(|sign| refusal.contains(sign))
 }
 
 fn role_from_name(name: &str) -> &'static str {
@@ -306,6 +305,17 @@ mod tests {
         assert_eq!(role_from_name("[Gmail]/Spam"), "junk");
         assert_eq!(role_from_name("Deleted Items"), "trash");
         assert_eq!(role_from_name("Projects/2026"), "other");
+    }
+
+    #[test]
+    fn busy_servers_are_not_wrong_passwords() {
+        assert!(is_temporary(
+            "[ALERT] Too many simultaneous connections. (Failure)"
+        ));
+        assert!(is_temporary("[UNAVAILABLE] Temporary System Error"));
+        assert!(!is_temporary(
+            "[AUTHENTICATIONFAILED] Invalid credentials (Failure)"
+        ));
     }
 
     #[test]

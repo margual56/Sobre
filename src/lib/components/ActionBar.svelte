@@ -14,8 +14,8 @@
   const row = $derived(selectedRow());
   const sender = $derived((app.detail?.row ?? row)?.from_addr ?? "");
   const inJunk = $derived(row?.folder_role === "junk");
-  const busy = $derived(Object.values(app.sync).some((s) => s.state === "syncing" || s.state === "connecting"));
-  const problem = $derived(Object.entries(app.sync).find(([, s]) => s.state === "error"));
+  const busy = $derived(Object.values(app.sync).some((s) => s === "syncing" || s === "connecting"));
+  const problem = $derived(Object.entries(app.troubles)[0]);
   const otherFolders = $derived(app.folders.filter((f) => f.role === "other" && (app.filter.accountId === null || f.account_id === app.filter.accountId)));
   const where = $derived(app.filter.folderId !== null ? `f:${app.filter.folderId}` : `r:${app.filter.role}`);
 
@@ -95,7 +95,7 @@
 
   <div class="group right">
     {#if problem}
-      <span class="problem selectable" title={problem[1].detail}>Cannot reach {accountName(problem[0])}</span>
+      <span class="problem selectable" title={problem[1]}>Cannot reach {accountName(problem[0])}</span>
     {/if}
     <label class="search">
       <Search size={15} />

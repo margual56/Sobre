@@ -124,7 +124,7 @@
     <h3>Accounts</h3>
     {#each app.accounts as a}
       <div class="item">
-        <span class="selectable">{a.email} <span class="muted">· {a.auth_kind === "oauth" ? "browser sign-in" : "password"}{#if app.sync[a.id]} · {app.sync[a.id].state}{/if}</span></span>
+        <span class="selectable">{a.email} <span class="muted">· {a.auth_kind === "oauth" ? "browser sign-in" : "password"}{#if app.sync[a.id]} · {app.sync[a.id]}{/if}</span></span>
         <span class="buttons">
           <button class="btn small" onclick={() => editSignature(a.id, a.signature)}><Signature size={14} />Signature</button>
           <button class="btn small danger" onclick={() => removeAccount(a.id, a.email)}><Trash2 size={14} />Remove</button>
@@ -138,7 +138,7 @@
           <button class="btn small" onclick={() => (editingSignatureOf = null)}>Cancel</button>
         </div>
       {/if}
-      {#if app.sync[a.id]?.state === "error"}<p class="error selectable">{app.sync[a.id].detail}</p>{/if}
+      {#if app.troubles[a.id]}<p class="error selectable">{app.troubles[a.id]}</p>{/if}
     {/each}
     <button class="btn small" onclick={() => (app.dialog = "account")}>Add account…</button>
 

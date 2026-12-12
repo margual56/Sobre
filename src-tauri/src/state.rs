@@ -40,6 +40,12 @@ pub enum Event {
         state: String,
         detail: String,
     },
+    /// An account stopped getting mail, or gets it again.
+    Trouble {
+        account_id: i64,
+        problem: Option<String>,
+        sign_in: bool,
+    },
     Sent,
     ThemeChanged,
     Locked,
@@ -68,6 +74,7 @@ pub struct AppState {
     pub verify_slots: Arc<Semaphore>,
     pub temp_files: Mutex<Vec<PathBuf>>,
     pub tray_problem: Mutex<Option<String>>,
+    pub troubles: Mutex<HashMap<i64, String>>,
     pub search_turn: AtomicU64,
     pub window_busy: AtomicBool,
     demo: AtomicBool,
@@ -98,6 +105,7 @@ impl AppState {
             opened_pgp: Mutex::default(),
             pgp_turn: Default::default(),
             tray_problem: Mutex::default(),
+            troubles: Mutex::default(),
             search_turn: Default::default(),
             window_busy: Default::default(),
             demo: Default::default(),
@@ -199,6 +207,7 @@ impl AppState {
             tx.send(SyncCmd::Stop).ok();
         }
         *self.db.lock().unwrap() = None;
+        self.troubles.lock().unwrap().clear();
         self.images_allowed.lock().unwrap().clear();
         self.compose_drafts.lock().unwrap().clear();
         self.opened_pgp.lock().unwrap().clear();
