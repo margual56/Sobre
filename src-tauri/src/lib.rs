@@ -14,6 +14,8 @@ pub mod render;
 pub mod state;
 pub mod trust;
 pub mod update;
+#[cfg(target_os = "linux")]
+pub mod wake;
 pub mod window;
 
 use std::sync::Arc;
@@ -85,11 +87,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
             let state = app.state::<Arc<AppState>>();
             match event.id().as_ref() {
                 "open" => window::show_main(app),
-                "check" => {
-                    for (_, tx) in state.syncers.lock().unwrap().iter() {
-                        tx.send(state::SyncCmd::Poke).ok();
-                    }
-                }
+                "check" => state.send_to_all_syncers(|| state::SyncCmd::Poke),
                 "compose" => window::compose(app),
                 "lock" => {
                     if state.mode() == Some(KeyMode::Passphrase) {
@@ -298,6 +296,16 @@ pub fn run() {
                     }
                     Err(e) => log::error!("could not open the mail store: {e:#}"),
                 }
+            }
+
+            #[cfg(target_os = "linux")]
+            {
+                let state = state.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Err(e) = wake::watch(state).await {
+                        log::warn!("cannot tell when the computer wakes up: {e:#}");
+                    }
+                });
             }
 
             let tray_problem = if !tray_available() {

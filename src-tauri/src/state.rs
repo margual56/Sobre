@@ -49,6 +49,7 @@ pub enum Event {
 pub enum SyncCmd {
     Poke,
     Flush,
+    Reconnect,
     Stop,
 }
 
@@ -287,6 +288,12 @@ impl AppState {
     pub fn send_to_syncer(&self, account_id: i64, cmd: SyncCmd) {
         if let Some(tx) = self.syncers.lock().unwrap().get(&account_id) {
             tx.send(cmd).ok();
+        }
+    }
+
+    pub fn send_to_all_syncers(&self, cmd: impl Fn() -> SyncCmd) {
+        for tx in self.syncers.lock().unwrap().values() {
+            tx.send(cmd()).ok();
         }
     }
 

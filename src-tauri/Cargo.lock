@@ -4722,6 +4722,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.0",
+ "socket2",
  "tauri",
  "tauri-build",
  "tauri-plugin-autostart",
@@ -4734,6 +4735,7 @@ dependencies = [
  "tokio-rustls",
  "url",
  "webkit2gtk",
+ "zbus",
  "zeroize",
 ]
 

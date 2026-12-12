@@ -4,18 +4,18 @@ use std::{
 };
 
 use anyhow::{anyhow, bail, Context, Result};
-use async_imap::types::{Flag, NameAttribute};
+use async_imap::types::{Flag, Mailbox, NameAttribute};
 use futures::TryStreamExt;
 use tokio::net::TcpStream;
 use tokio_rustls::{
-    client::TlsStream,
     rustls::{pki_types::ServerName, ClientConfig, RootCertStore},
     TlsConnector,
 };
 
+use super::wire::{self, Idling, Impatient, Wire};
 use crate::accounts::{oauth, Login};
 
-pub type Session = async_imap::Session<TlsStream<TcpStream>>;
+pub type Session = async_imap::Session<Box<dyn Wire>>;
 
 pub fn tls_config() -> Arc<ClientConfig> {
     static CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
@@ -57,21 +57,41 @@ pub struct Conn {
     pub can_idle: bool,
     pub is_gmail: bool,
     pub can_send_literals: bool,
+    pub idling: Idling,
+    pub synced_inbox: Option<InboxSize>,
 }
 
-pub async fn connect(host: &str, port: u16, user: &str, login: &Login) -> Result<Conn> {
+pub type InboxSize = (u32, Option<u32>);
+
+pub fn size(mailbox: &Mailbox) -> InboxSize {
+    (mailbox.exists, mailbox.uid_next)
+}
+
+async fn open(host: &str, port: u16, idling: Idling) -> Result<Box<dyn Wire>> {
     let tcp = tokio::time::timeout(Duration::from_secs(20), TcpStream::connect((host, port)))
         .await
         .map_err(|_| anyhow!("timed out connecting to {host}"))?
         .with_context(|| format!("connecting to {host}:{port}"))?;
     tcp.set_nodelay(true).ok();
+    wire::watch_for_death(&tcp)
+        .map_err(|e| log::warn!("setting up keepalive: {e}"))
+        .ok();
+    let tcp = Impatient::new(tcp, idling);
+    #[cfg(test)]
+    if host == super::fake_server::HOST {
+        return Ok(Box::new(tcp));
+    }
     let name = ServerName::try_from(host.to_string()).context("invalid server name")?;
     let tls = TlsConnector::from(tls_config())
         .connect(name, tcp)
         .await
         .context("TLS handshake failed")?;
+    Ok(Box::new(tls))
+}
 
-    let mut client = async_imap::Client::new(tls);
+pub async fn connect(host: &str, port: u16, user: &str, login: &Login) -> Result<Conn> {
+    let idling = Idling::default();
+    let mut client = async_imap::Client::new(open(host, port, idling.clone()).await?);
     client
         .read_response()
         .await
@@ -100,6 +120,8 @@ pub async fn connect(host: &str, port: u16, user: &str, login: &Login) -> Result
         is_gmail: caps.has_str("X-GM-EXT-1"),
         can_send_literals: caps.has_str("LITERAL+") || caps.has_str("LITERAL-"),
         session,
+        idling,
+        synced_inbox: None,
     })
 }
 

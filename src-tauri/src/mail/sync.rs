@@ -64,14 +64,24 @@ fn status(state: &AppState, account_id: i64, s: &str, detail: impl Into<String>)
     });
 }
 
+const FIRST_RETRY: u64 = 15;
+
 async fn run_account(state: Arc<AppState>, account_id: i64, mut rx: UnboundedReceiver<SyncCmd>) {
-    let mut backoff = 15;
+    let mut backoff = FIRST_RETRY;
+    let mut ever_synced = false;
     loop {
         let Ok(Some(account)) = state.with_db(|c| store::account(c, account_id)) else {
             return;
         };
-        match session(&state, &account, &mut rx).await {
-            Ok(()) => return,
+        let mut synced = false;
+        let ended = session(&state, &account, &mut rx, ever_synced, &mut synced).await;
+        if synced {
+            ever_synced = true;
+            backoff = FIRST_RETRY;
+        }
+        match ended {
+            Ok(End::Stopped) => return,
+            Ok(End::Reconnect) => continue,
             Err(e) => {
                 log::warn!("sync for account {account_id} stopped: {e:#}");
                 status(&state, account_id, "error", format!("{e:#}"));
@@ -81,10 +91,15 @@ async fn run_account(state: Arc<AppState>, account_id: i64, mut rx: UnboundedRec
             _ = tokio::time::sleep(Duration::from_secs(backoff)) => backoff = (backoff * 2).min(300),
             cmd = rx.recv() => match cmd {
                 Some(SyncCmd::Stop) | None => return,
-                Some(_) => backoff = 15,
+                Some(_) => backoff = FIRST_RETRY,
             },
         }
     }
+}
+
+enum End {
+    Stopped,
+    Reconnect,
 }
 
 enum Wake {
@@ -93,13 +108,21 @@ enum Wake {
     Cmd(SyncCmd),
 }
 
-async fn wait(conn: Conn, rx: &mut UnboundedReceiver<SyncCmd>) -> Result<(Conn, Wake)> {
+/// Gives no connection back when a new one is needed.
+async fn wait(mut conn: Conn, rx: &mut UnboundedReceiver<SyncCmd>) -> Result<Option<(Conn, Wake)>> {
+    let inbox = conn.session.select("INBOX").await?;
+    if conn.synced_inbox != Some(imap::size(&inbox)) {
+        return Ok(Some((conn, Wake::NewData)));
+    }
     if !conn.can_idle {
         let wake = tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(60)) => Wake::Timeout,
             cmd = rx.recv() => Wake::Cmd(cmd.unwrap_or(SyncCmd::Stop)),
         };
-        return Ok((conn, wake));
+        if let Wake::Cmd(SyncCmd::Reconnect) = wake {
+            return Ok(None);
+        }
+        return Ok(Some((conn, wake)));
     }
     let Conn {
         session,
@@ -107,9 +130,12 @@ async fn wait(conn: Conn, rx: &mut UnboundedReceiver<SyncCmd>) -> Result<(Conn, 
         can_idle,
         is_gmail,
         can_send_literals,
+        idling,
+        synced_inbox,
     } = conn;
     let mut idle = session.idle();
     idle.init().await?;
+    idling.set(true);
     let wake = {
         let (fut, _interrupt) = idle.wait_with_timeout(Duration::from_secs(9 * 60));
         tokio::pin!(fut);
@@ -121,17 +147,21 @@ async fn wait(conn: Conn, rx: &mut UnboundedReceiver<SyncCmd>) -> Result<(Conn, 
             cmd = rx.recv() => Wake::Cmd(cmd.unwrap_or(SyncCmd::Stop)),
         }
     };
+    if let Wake::Cmd(SyncCmd::Reconnect) = wake {
+        return Ok(None);
+    }
+    idling.set(false);
     let session = idle.done().await?;
-    Ok((
-        Conn {
-            session,
-            can_move,
-            can_idle,
-            is_gmail,
-            can_send_literals,
-        },
-        wake,
-    ))
+    let conn = Conn {
+        session,
+        can_move,
+        can_idle,
+        is_gmail,
+        can_send_literals,
+        idling,
+        synced_inbox,
+    };
+    Ok(Some((conn, wake)))
 }
 
 async fn connect(state: &Arc<AppState>, account: &Account) -> Result<Conn> {
@@ -149,7 +179,9 @@ async fn session(
     state: &Arc<AppState>,
     account: &Account,
     rx: &mut UnboundedReceiver<SyncCmd>,
-) -> Result<()> {
+    notify: bool,
+    synced: &mut bool,
+) -> Result<End> {
     status(state, account.id, "connecting", "");
     let mut conn = connect(state, account).await?;
 
@@ -157,20 +189,23 @@ async fn session(
     let folders = imap::list_folders(&mut conn).await?;
     state.with_db(|c| store::sync_folders(c, account.id, &folders))?;
     ops::run_pending(state, account, &mut conn).await?;
-    full_pass(state, account, &mut conn, false).await?;
+    full_pass(state, account, &mut conn, notify).await?;
+    *synced = true;
 
     loop {
         status(state, account.id, "idle", "");
         memory::return_unused();
-        conn.session.select("INBOX").await?;
-        let (back, wake) = wait(conn, rx).await?;
+        let Some((back, wake)) = wait(conn, rx).await? else {
+            return Ok(End::Reconnect);
+        };
         conn = back;
         status(state, account.id, "syncing", "");
         match wake {
             Wake::Cmd(SyncCmd::Stop) => {
                 conn.session.logout().await.ok();
-                return Ok(());
+                return Ok(End::Stopped);
             }
+            Wake::Cmd(SyncCmd::Reconnect) => return Ok(End::Reconnect),
             Wake::NewData => {
                 ops::run_pending(state, account, &mut conn).await?;
                 if let Some(inbox) =
@@ -310,6 +345,9 @@ async fn sync_folder(
         }
         Err(e) => return Err(e.into()),
     };
+    if folder.role == "inbox" {
+        conn.synced_inbox = Some(imap::size(&mailbox));
+    }
     let validity = mailbox.uid_validity.map(i64::from);
     if folder.uidvalidity.is_some() && folder.uidvalidity != validity {
         state.with_db(|c| store::clear_downloaded(c, folder.id))?;
@@ -677,4 +715,73 @@ pub async fn fetch_body_now(state: &Arc<AppState>, message_id: i64) -> Result<Ve
         .ok_or_else(|| anyhow!("the server no longer has this message"))?;
     process_body(state, &account, message_id, &raw)?;
     Ok(raw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::fake_server::{Client, FakeServer};
+    use super::*;
+
+    #[tokio::test]
+    async fn new_mail_arrives_while_waiting() {
+        let server = FakeServer::start().await;
+        server.deliver("first");
+        let client = Client::new(&server);
+        client.sync().await;
+        assert_eq!(client.subjects("inbox"), ["first"]);
+
+        server.deliver("second");
+        client
+            .until("a notification", || {
+                client.saw(|e| matches!(e, Event::NewMail { subject, .. } if subject == "second"))
+            })
+            .await;
+        assert_eq!(client.subjects("inbox"), ["second", "first"]);
+    }
+
+    #[tokio::test]
+    async fn a_silent_server_is_given_up_on() {
+        let server = FakeServer::start().await;
+        let client = Client::new(&server);
+        client.sync().await;
+
+        server.contents().silent = true;
+        client.state.poke(client.account.id);
+        client
+            .until("the connection to fail", || {
+                client.saw(|e| {
+                    matches!(e, Event::SyncStatus { detail, .. } if detail.contains("stopped answering"))
+                })
+            })
+            .await;
+
+        server.contents().silent = false;
+        server.deliver("meanwhile");
+        client.state.poke(client.account.id);
+        client
+            .until("a notification", || {
+                client
+                    .saw(|e| matches!(e, Event::NewMail { subject, .. } if subject == "meanwhile"))
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn reconnecting_does_not_wait_for_the_old_connection() {
+        let server = FakeServer::start().await;
+        let client = Client::new(&server);
+        client.sync().await;
+        client
+            .until("IDLE", || server.contents().count("IDLE") == 1)
+            .await;
+        client
+            .state
+            .send_to_syncer(client.account.id, SyncCmd::Reconnect);
+        client
+            .until("a second IDLE", || server.contents().count("IDLE") == 2)
+            .await;
+        assert_eq!(server.contents().count("DONE"), 0);
+        assert_eq!(server.contents().count("LOGIN"), 2);
+        assert!(!client.saw(|e| matches!(e, Event::SyncStatus { state, .. } if state == "error")));
+    }
 }
