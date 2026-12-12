@@ -12,7 +12,7 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 
 use super::{
     imap::{self, Conn},
-    ops, parse,
+    ops, outbox, parse,
 };
 use crate::{
     accounts::{login_for, SignInRejected},
@@ -45,6 +45,7 @@ pub fn start(state: &Arc<AppState>, account_id: i64) {
 }
 
 pub fn start_all(state: &Arc<AppState>) {
+    state.outbox_changed.notify_one();
     for account in state.with_db(store::accounts).unwrap_or_default() {
         start(state, account.id);
     }
@@ -226,6 +227,7 @@ async fn session(
     full_pass(state, account, &mut conn, notify).await?;
     *synced = true;
     clear_trouble(state, account.id);
+    outbox::retry_waiting(state);
 
     loop {
         status(state, account.id, "idle", "");

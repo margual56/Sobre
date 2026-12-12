@@ -18,7 +18,10 @@ pub mod update;
 pub mod wake;
 pub mod window;
 
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
 
 use tauri::{
     image::Image,
@@ -81,6 +84,13 @@ fn current_problem(state: &AppState) -> Option<String> {
             return Some(format!("No mail from {}", account.email));
         }
         _ => return Some(format!("No mail from {} accounts", troubles.len())),
+    }
+    let outgoing = state.with_db(db::outbox::list).ok()?;
+    if outgoing
+        .iter()
+        .any(|m| m.stage == db::outbox::Stage::Failed)
+    {
+        return Some("A message was not sent".into());
     }
     match state.with_db(db::store::stuck_ops).ok()?.len() {
         0 => None,
@@ -215,6 +225,9 @@ fn on_event(app: &AppHandle, state: &AppState, event: Event) {
                 );
             }
         }
+        Event::NotSent { error } => {
+            notify::show(app, "Your message was not sent".into(), error.clone(), None)
+        }
         Event::Locked => {
             // Compose windows hold decrypted text.
             for (label, window) in app.webview_windows() {
@@ -225,13 +238,36 @@ fn on_event(app: &AppHandle, state: &AppState, event: Event) {
         }
         _ => {}
     }
-    if let Event::MailChanged { .. } | Event::Trouble { .. } | Event::Locked | Event::Reset = event
+    if let Event::MailChanged { .. }
+    | Event::Trouble { .. }
+    | Event::OutboxChanged
+    | Event::NotSent { .. }
+    | Event::Locked
+    | Event::Reset = event
     {
         update_tray(app, state)
             .map_err(|e| log::warn!("updating the tray: {e}"))
             .ok();
     }
     app.emit("backend", &event).ok();
+}
+
+/// Returns whether quitting has to wait.
+fn finish_sending(app: &AppHandle) -> bool {
+    static TRIED: AtomicBool = AtomicBool::new(false);
+    let state = app.state::<Arc<AppState>>().inner().clone();
+    if !mail::outbox::has_untried(&state) || TRIED.swap(true, Ordering::Relaxed) {
+        return false;
+    }
+    for window in app.webview_windows().into_values() {
+        window.hide().ok();
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        mail::outbox::finish(&state).await;
+        app.exit(0);
+    });
+    true
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -319,6 +355,9 @@ pub fn run() {
             commands::open_attachment,
             commands::pick_files,
             commands::send_message,
+            commands::list_outbox,
+            commands::send_now,
+            commands::withdraw_message,
             commands::pgp_status,
             commands::pgp_create_key,
             commands::pgp_import_file,
@@ -381,6 +420,7 @@ pub fn run() {
                 }
             }
 
+            tauri::async_runtime::spawn(mail::outbox::run(state.clone()));
             let woken = state.clone();
             tauri::async_runtime::spawn(async move {
                 if let Err(e) = wake::watch(woken).await {
@@ -412,6 +452,11 @@ pub fn run() {
         RunEvent::ExitRequested {
             code: None, api, ..
         } if app.state::<Arc<AppState>>().has_tray() => api.prevent_exit(),
+        RunEvent::ExitRequested { api, code, .. }
+            if code != Some(tauri::RESTART_EXIT_CODE) && finish_sending(app) =>
+        {
+            api.prevent_exit()
+        }
         _ => {}
     });
 }

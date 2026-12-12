@@ -1,5 +1,5 @@
 import { listen } from "@tauri-apps/api/event";
-import { api, type Theme, type Account, type BackendEvent, type Folder, type KeyMode, type MessageDetail, type MessageRow, type ServerMatches, type Stage, type StuckChange } from "./api";
+import { api, type Theme, type Account, type BackendEvent, type Folder, type KeyMode, type MessageDetail, type MessageRow, type ServerMatches, type Stage, type Outgoing, type StuckChange } from "./api";
 import { errorText } from "./format";
 import { domainOf } from "./services";
 
@@ -48,6 +48,7 @@ export const app = $state({
   sync: {} as Record<number, string>,
   troubles: {} as Record<number, string>,
   stuck: [] as StuckChange[],
+  outbox: [] as Outgoing[],
   toast: null as null | { text: string; undo?: () => Promise<unknown> },
   compose: null as ComposeInit | null,
   dialog: null as null | "settings" | "account" | "stats",
@@ -136,9 +137,14 @@ export async function refreshStatus() {
   }
 }
 
+export async function refreshUnfinished() {
+  app.stuck = await api.stuckChanges();
+  app.outbox = await api.outbox();
+}
+
 async function refreshLists() {
   app.folders = await api.folders();
-  app.stuck = await api.stuckChanges();
+  await refreshUnfinished();
   await loadMessages();
 }
 
@@ -443,6 +449,30 @@ export async function editDraft(id: number) {
   if (init) app.compose = init;
 }
 
+export async function editOutgoing(id: number) {
+  const { draft, lost_files } = await api.withdraw(id);
+  const init: ComposeInit = {
+    accountId: draft.account_id,
+    to: draft.to.join(", "),
+    cc: draft.cc.join(", "),
+    bcc: draft.bcc.join(", "),
+    subject: draft.subject,
+    body: draft.body,
+    inReplyTo: draft.in_reply_to,
+    references: draft.references,
+    replyToId: draft.reply_to_id,
+    markdown: draft.markdown,
+    files: draft.attachments,
+    sign: draft.sign,
+    encrypt: draft.encrypt,
+    quotesEncrypted: draft.encrypt,
+    unsaved: true,
+  };
+  if (app.compose) await api.openComposeWindow(init);
+  else app.compose = init;
+  if (lost_files.length) toast("Its attachments are no longer there. Attach them again.");
+}
+
 let reloadTimer: ReturnType<typeof setTimeout> | undefined;
 
 function scheduleReload() {
@@ -477,8 +507,16 @@ export async function startListening() {
       case "theme_changed":
         void loadDisplay();
         break;
+      case "queued":
+        toast("Sending…", () => editOutgoing(payload.id));
+        break;
+      case "outbox_changed":
+      case "not_sent":
+        if (app.stage === "ready") void attempt(refreshUnfinished);
+        break;
       case "sent":
         toast("Message sent.");
+        if (app.stage === "ready") void attempt(refreshUnfinished);
         break;
       case "reset":
         app.messages = [];

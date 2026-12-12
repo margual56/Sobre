@@ -3,6 +3,7 @@
   import { actions, app, extendPick, openFromOutside, pickAll, refreshStatus, startCompose, startListening, step, toast, undoLast } from "$lib/app.svelte";
   import { api } from "$lib/api";
   import { errorText } from "$lib/format";
+  import Unfinished from "$lib/components/Unfinished.svelte";
   import UpdatePopup from "$lib/components/UpdatePopup.svelte";
   import TrayWarning from "$lib/components/TrayWarning.svelte";
   import AskDialog from "$lib/components/AskDialog.svelte";
@@ -12,7 +13,6 @@
   import Gate from "$lib/components/Gate.svelte";
   import MessageList from "$lib/components/MessageList.svelte";
   import Reader from "$lib/components/Reader.svelte";
-  import StuckChanges from "$lib/components/StuckChanges.svelte";
   import StatsDialog from "$lib/components/StatsDialog.svelte";
   import SettingsDialog from "$lib/components/SettingsDialog.svelte";
 
@@ -93,7 +93,7 @@
 {:else}
   <div class="shell" class:dragging>
     <ActionBar />
-    <StuckChanges />
+    <Unfinished />
     <div class="panes">
       <div class="left" style:width="{listWidth}px"><MessageList /></div>
       <!-- svelte-ignore a11y_no_static_element_interactions -->

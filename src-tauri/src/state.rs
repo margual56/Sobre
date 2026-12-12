@@ -12,7 +12,7 @@ use anyhow::{anyhow, bail, Result};
 use mail_auth::MessageAuthenticator;
 use rusqlite::Connection;
 use serde::Serialize;
-use tokio::sync::{mpsc::UnboundedSender, Semaphore};
+use tokio::sync::{mpsc::UnboundedSender, Notify, Semaphore};
 use zeroize::Zeroizing;
 
 use crate::db::{
@@ -47,6 +47,13 @@ pub enum Event {
         problem: Option<String>,
         sign_in: bool,
     },
+    Queued {
+        id: i64,
+    },
+    OutboxChanged,
+    NotSent {
+        error: String,
+    },
     Sent,
     ThemeChanged,
     Locked,
@@ -78,6 +85,9 @@ pub struct AppState {
     pub troubles: Mutex<HashMap<i64, String>>,
     pub search_turn: AtomicU64,
     pub undo_turn: AtomicU64,
+    pub outbox_changed: Notify,
+    /// The text of encrypted mail in the outbox, to edit it again.
+    pub outgoing_secrets: Mutex<HashMap<i64, String>>,
     pub window_busy: AtomicBool,
     demo: AtomicBool,
     pub compose_drafts: Mutex<HashMap<u32, serde_json::Value>>,
@@ -110,6 +120,8 @@ impl AppState {
             troubles: Mutex::default(),
             search_turn: Default::default(),
             undo_turn: Default::default(),
+            outbox_changed: Notify::new(),
+            outgoing_secrets: Mutex::default(),
             window_busy: Default::default(),
             demo: Default::default(),
             sink: Mutex::new(None),
@@ -211,6 +223,7 @@ impl AppState {
         }
         *self.db.lock().unwrap() = None;
         self.troubles.lock().unwrap().clear();
+        self.outgoing_secrets.lock().unwrap().clear();
         self.images_allowed.lock().unwrap().clear();
         self.compose_drafts.lock().unwrap().clear();
         self.opened_pgp.lock().unwrap().clear();

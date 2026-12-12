@@ -1,4 +1,4 @@
-//! A small IMAP server in memory, for tests.
+//! A small mail server in memory, for tests.
 
 use std::{
     path::PathBuf,
@@ -96,6 +96,10 @@ pub struct Contents {
     pub hang_up_on: Option<&'static str>,
     /// Accepts connections and commands but never answers.
     pub silent: bool,
+    /// The recipients and text of the mail sent through it.
+    pub sent: Vec<(Vec<String>, String)>,
+    /// What SMTP answers to commands starting with this; nothing hangs up.
+    pub smtp_answer: Option<(&'static str, &'static str)>,
 }
 
 impl Contents {
@@ -112,11 +116,13 @@ pub struct FakeServer {
     contents: Arc<Mutex<Contents>>,
     arrivals: watch::Sender<()>,
     port: u16,
+    smtp_port: u16,
 }
 
 impl FakeServer {
     pub async fn start() -> Self {
         let listener = TcpListener::bind((HOST, 0)).await.unwrap();
+        let smtp = TcpListener::bind((HOST, 0)).await.unwrap();
         let mailboxes = [
             ("INBOX", ""),
             ("Sent", "\\Sent"),
@@ -139,7 +145,14 @@ impl FakeServer {
             })),
             arrivals: watch::Sender::new(()),
             port: listener.local_addr().unwrap().port(),
+            smtp_port: smtp.local_addr().unwrap().port(),
         };
+        let contents = server.contents.clone();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = smtp.accept().await {
+                tokio::spawn(serve_smtp(tcp, contents.clone()));
+            }
+        });
         let (contents, arrivals) = (server.contents.clone(), server.arrivals.clone());
         tokio::spawn(async move {
             while let Ok((tcp, _)) = listener.accept().await {
@@ -251,6 +264,58 @@ async fn serve(tcp: TcpStream, contents: Arc<Mutex<Contents>>, mut arrivals: wat
         if write.write_all(answer.as_bytes()).await.is_err() {
             return;
         }
+    }
+}
+
+async fn serve_smtp(tcp: TcpStream, contents: Arc<Mutex<Contents>>) {
+    let (read, mut write) = tcp.into_split();
+    let mut read = BufReader::new(read);
+    let mut recipients = Vec::new();
+    write.write_all(b"220 ready\r\n").await.ok();
+    loop {
+        let mut line = String::new();
+        if read.read_line(&mut line).await.unwrap_or(0) == 0 {
+            return;
+        }
+        let answer = |command: &str| {
+            let forced = contents.lock().unwrap().smtp_answer;
+            forced
+                .filter(|(prefix, _)| command.starts_with(prefix))
+                .map(|(_, answer)| answer)
+        };
+        let mut reply = match answer(&line) {
+            Some("") => return,
+            Some(forced) => forced,
+            None if line.starts_with("EHLO") => "250-fake\r\n250 AUTH PLAIN LOGIN",
+            None if line.starts_with("AUTH") => "235 welcome",
+            None if line.starts_with("DATA") => "354 go on",
+            None => "250 fine",
+        };
+        if let Some(to) = line.strip_prefix("RCPT TO:<") {
+            recipients.extend(to.split('>').next().map(str::to_string));
+        }
+        if reply.starts_with("354") {
+            write.write_all(b"354 go on\r\n").await.ok();
+            let mut text = String::new();
+            while !text.ends_with("\r\n.\r\n") {
+                if read.read_line(&mut text).await.unwrap_or(0) == 0 {
+                    return;
+                }
+            }
+            reply = match answer("the end of DATA") {
+                Some("") => return,
+                Some(forced) => forced,
+                None => "250 accepted",
+            };
+            if reply.starts_with("250") {
+                let recipients = std::mem::take(&mut recipients);
+                contents.lock().unwrap().sent.push((recipients, text));
+            }
+        }
+        write
+            .write_all(format!("{reply}\r\n").as_bytes())
+            .await
+            .ok();
     }
 }
 
@@ -424,6 +489,8 @@ impl Client {
         let mut account = Account::sample("me@example.invalid");
         account.imap_host = HOST.into();
         account.imap_port = server.port;
+        account.smtp_host = HOST.into();
+        account.smtp_port = server.smtp_port;
         account.id = state
             .with_db(|c| {
                 let id = store::insert_account(c, &account)?;

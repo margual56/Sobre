@@ -201,6 +201,9 @@ export type BackendEvent =
   | { type: "new_mail"; account_id: number; from: string; subject: string; count: number }
   | { type: "sync_status"; account_id: number; state: string; detail: string }
   | { type: "trouble"; account_id: number; problem: string | null }
+  | { type: "queued"; id: number }
+  | { type: "outbox_changed" }
+  | { type: "not_sent" }
   | { type: "sent" }
   | { type: "theme_changed" }
   | { type: "reset" }
@@ -215,6 +218,15 @@ export interface ServerMatches {
 export interface Change {
   id: number;
   account_id: number;
+}
+
+export interface Outgoing {
+  id: number;
+  account: string;
+  subject: string;
+  stage: "waiting" | "sending" | "failed";
+  attempts: number;
+  error: string;
 }
 
 export interface StuckChange {
@@ -286,6 +298,9 @@ export const api = {
   saveDraft: (draft: Draft) => invoke<string>("save_draft", { draft }),
   discardDraft: (accountId: number, draftId: string) => invoke<void>("discard_draft", { accountId, draftId }),
   openDraft: <T>(id: number) => invoke<T>("open_draft", { id }),
+  outbox: () => invoke<Outgoing[]>("list_outbox"),
+  sendNow: (id: number) => invoke<void>("send_now", { id }),
+  withdraw: (id: number) => invoke<{ draft: Draft; lost_files: string[] }>("withdraw_message", { id }),
   send: (draft: Draft) => invoke<void>("send_message", { draft }),
 
   stats: () => invoke<Stats>("get_stats"),

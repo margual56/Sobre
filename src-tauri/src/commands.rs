@@ -19,7 +19,7 @@ use crate::{
         store::{self, Account, Folder, ListQuery, MessageRow},
     },
     icons,
-    mail::{drafts, imap, ops, parse, smtp, sync},
+    mail::{drafts, imap, ops, outbox, parse, smtp, sync},
     pgp::{self, Gpg},
     private_file,
     render::{protocol, sanitize::ORIGIN, RenderKind, View},
@@ -821,6 +821,17 @@ pub fn discard_draft(state: Shared, account_id: i64, draft_id: String) -> Cmd<()
     fail(drafts::discard(&state, account_id, &draft_id))
 }
 
+fn extract_attachments(state: &AppState, msg: &mail_parser::Message) -> Result<Vec<String>> {
+    parse::attachments(msg)
+        .iter()
+        .map(|a| {
+            let (name, data) = attachment(msg, a.index)?;
+            let path = write_private(state, &name, &data)?;
+            Ok(path.to_string_lossy().into_owned())
+        })
+        .collect()
+}
+
 #[tauri::command]
 pub async fn open_draft(state: Shared<'_>, id: i64) -> Cmd<drafts::Saved> {
     let state = state.inner().clone();
@@ -834,12 +845,7 @@ pub async fn open_draft(state: Shared<'_>, id: i64) -> Cmd<drafts::Saved> {
                 bail!(error);
             }
             let msg = parse::parse(&opened.raw).ok_or_else(|| anyhow!("unreadable draft"))?;
-            let mut files = Vec::new();
-            for a in parse::attachments(&msg) {
-                let (name, data) = attachment(&msg, a.index)?;
-                let path = write_private(&state, &name, &data)?;
-                files.push(path.to_string_lossy().into_owned());
-            }
+            let files = extract_attachments(&state, &msg)?;
             state.with_db(|c| drafts::load(c, row.account_id, &opened.raw, files))
         }
         .await,
@@ -851,50 +857,44 @@ pub async fn send_message(state: Shared<'_>, draft: smtp::Draft) -> Cmd<()> {
     if state.is_demo() {
         return Err("Not available in the demo mailbox.".into());
     }
-    let state = state.inner().clone();
-    fail(
-        async {
-            let account = state
-                .with_db(|c| store::account(c, draft.account_id))?
-                .ok_or_else(|| anyhow!("pick an account to send from"))?;
-            let sender = account.clone();
-            let outgoing = draft.clone();
-            let message = blocking(move || {
-                let gpg = Gpg::default();
-                let protection = gpg.protection(&sender.email, &outgoing)?;
-                smtp::build_protected(&sender, &outgoing, &gpg, &protection)
-            })
-            .await?;
-            let raw = message.formatted();
-            let login = accounts::login_for(&state, &account).await?;
-            smtp::send(&account, &login, message).await?;
+    fail(outbox::add(state.inner(), draft).await.map(drop))
+}
 
-            // Gmail files sent mail by itself; everyone else needs a copy uploaded.
-            let is_gmail = matches!(
-                crate::render::sanitize::host_tail(&account.imap_host).as_str(),
-                "gmail.com" | "googlemail.com"
-            );
-            if !is_gmail
-                && state
-                    .with_db(|c| store::folder_by_role(c, account.id, "sent"))?
-                    .is_some()
-            {
-                ops::enqueue(&state, account.id, &ops::append_op("sent", &raw))?;
-            }
-            if let Some(id) = &draft.draft_id {
-                drafts::discard(&state, account.id, id)
-                    .map_err(|e| log::warn!("removing the sent draft: {e:#}"))
-                    .ok();
-            }
-            if let Some(id) = draft.reply_to_id {
-                actions::set_flag(&state, &[id], "answered", true).ok();
-            }
-            state.poke(account.id);
-            state.emit(crate::state::Event::Sent);
-            Ok(())
-        }
-        .await,
-    )
+#[tauri::command]
+pub fn list_outbox(state: Shared) -> Cmd<Vec<db::outbox::Outgoing>> {
+    fail(state.with_db(db::outbox::list))
+}
+
+#[tauri::command]
+pub fn send_now(state: Shared, id: i64) -> Cmd<()> {
+    fail(outbox::send_now(&state, id))
+}
+
+#[derive(Serialize)]
+pub struct Withdrawn {
+    draft: smtp::Draft,
+    lost_files: Vec<String>,
+}
+
+#[tauri::command]
+pub async fn withdraw_message(state: Shared<'_>, id: i64) -> Cmd<Withdrawn> {
+    let (mut draft, letter) = fail(outbox::withdraw(state.inner(), id).await)?;
+    let (kept, lost): (Vec<String>, Vec<String>) = std::mem::take(&mut draft.attachments)
+        .into_iter()
+        .partition(|path| std::path::Path::new(path).is_file());
+    // The files of a reopened draft were temporary, but the message has a copy.
+    let recovered = if lost.is_empty() || draft.encrypt {
+        None
+    } else {
+        parse::parse(&letter.raw).and_then(|msg| extract_attachments(&state, &msg).ok())
+    };
+    let lost_files = if recovered.is_some() {
+        Vec::new()
+    } else {
+        lost
+    };
+    draft.attachments = recovered.unwrap_or(kept);
+    Ok(Withdrawn { draft, lost_files })
 }
 
 #[tauri::command]

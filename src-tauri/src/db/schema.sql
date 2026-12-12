@@ -97,6 +97,20 @@ CREATE TABLE IF NOT EXISTS pending_ops (
     created_at INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS outbox (
+    id         INTEGER PRIMARY KEY,
+    account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    subject    TEXT NOT NULL,
+    draft      TEXT NOT NULL,                -- JSON-encoded mail::smtp::Draft, to edit it again
+    recipients TEXT NOT NULL,                -- JSON; the message does not name the Bcc ones
+    raw        BLOB NOT NULL,
+    stage      TEXT NOT NULL DEFAULT 'waiting', -- waiting | sending | failed
+    due        INTEGER NOT NULL,
+    attempts   INTEGER NOT NULL DEFAULT 0,
+    error      TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS icon_cache (
     domain     TEXT PRIMARY KEY,
     mime       TEXT,                         -- NULL records a miss
