@@ -125,9 +125,16 @@ pub async fn finish(state: &AppState) {
 /// Sends letters one at a time for as long as the program runs.
 pub async fn run(state: Arc<AppState>) {
     loop {
+        if state.with_db(outbox::fail_interrupted).unwrap_or(false) {
+            state.emit(Event::OutboxChanged);
+        }
         while let Ok(Some(letter)) = state.with_db(outbox::take_due) {
             state.emit(Event::OutboxChanged);
             let sent = send(&state, &letter).await;
+            // Locking does not stop a delivery, but its result has to wait.
+            while state.is_demo() || !state.is_unlocked() {
+                state.outbox_changed.notified().await;
+            }
             settle(&state, &letter, sent)
                 .map_err(|e| log::error!("recording what happened to a message: {e:#}"))
                 .ok();
@@ -149,8 +156,7 @@ pub async fn run(state: Arc<AppState>) {
 async fn send(state: &AppState, letter: &Letter) -> Result<(), smtp::Failure> {
     let account = state
         .with_db(|c| store::account(c, letter.account_id))
-        .ok()
-        .flatten()
+        .map_err(|e| smtp::Failure::NotSent(e.to_string()))?
         .ok_or_else(|| smtp::Failure::Refused("the account was removed".into()))?;
     let login = accounts::login_for(state, &account).await.map_err(|e| {
         if e.is::<SignInRejected>() {
@@ -214,7 +220,7 @@ fn after_sending(state: &Arc<AppState>, letter: &Letter) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::fake_server::{Client, FakeServer};
+    use super::super::fake_server::{Client, FakeServer, PASSPHRASE};
     use super::*;
 
     async fn start() -> (FakeServer, Client) {
@@ -292,6 +298,52 @@ mod tests {
         client
             .until("the delivery", || server.contents().sent.len() == 1)
             .await;
+    }
+
+    #[tokio::test]
+    async fn locking_does_not_lose_the_result() {
+        let (server, client) = start().await;
+        server.contents().smtp_hold = true;
+        add(&client.state, draft(&client, "once")).await.unwrap();
+        client
+            .until("the delivery to start", || server.contents().smtp_held)
+            .await;
+        client.state.lock();
+        server.contents().smtp_hold = false;
+        client
+            .until("the delivery", || server.contents().sent.len() == 1)
+            .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        client.state.unlock(Some(PASSPHRASE)).unwrap();
+        crate::mail::sync::start_all(&client.state);
+        client
+            .until("the copy", || client.subjects("sent") == ["once"])
+            .await;
+        assert!(waiting(&client).is_empty());
+        assert!(!client.saw(|e| matches!(e, Event::NotSent { .. })));
+        assert_eq!(server.contents().sent.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn interrupted_mail_is_not_sent_again() {
+        let server = FakeServer::start().await;
+        let client = Client::new(&server);
+        add(&client.state, draft(&client, "once")).await.unwrap();
+        client
+            .state
+            .with_db(|c| {
+                outbox::hurry(c)?;
+                outbox::take_due(c)
+            })
+            .unwrap()
+            .unwrap();
+        tokio::spawn(run(client.state.clone()));
+        client
+            .until("the warning", || waiting(&client)[0].stage == Stage::Failed)
+            .await;
+        assert!(waiting(&client)[0].error.contains("may have arrived"));
+        assert!(server.contents().sent.is_empty());
     }
 
     #[tokio::test]

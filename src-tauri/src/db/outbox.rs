@@ -105,6 +105,16 @@ fn letter(r: &Row) -> rusqlite::Result<Letter> {
 
 const LETTER: &str = "id, account_id, draft, recipients, raw, attempts";
 
+/// Nothing is being sent when this is called, so these never finished.
+pub fn fail_interrupted(conn: &Connection) -> Result<bool> {
+    Ok(conn.execute(
+        "UPDATE outbox SET stage = 'failed',
+                error = 'Sobre stopped while sending this, so it may have arrived.'
+         WHERE stage = 'sending'",
+        [],
+    )? > 0)
+}
+
 /// Takes the next letter whose time has come and marks it as being sent.
 pub fn take_due(conn: &Connection) -> Result<Option<Letter>> {
     Ok(conn

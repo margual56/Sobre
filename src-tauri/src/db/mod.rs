@@ -67,10 +67,7 @@ pub fn open(data_dir: &Path, key: &DbKey) -> Result<Connection> {
     )?;
     threads::assign_missing(&conn)?;
     conn.execute_batch(
-        "UPDATE outbox SET stage = 'failed',
-                error = 'Sobre stopped while sending this, so it may have arrived.'
-           WHERE stage = 'sending';
-         UPDATE messages SET auth_verdict = NULL, auth_detail = NULL
+        "UPDATE messages SET auth_verdict = NULL, auth_detail = NULL
            WHERE auth_verdict IS NOT NULL
              AND folder_id IN (SELECT id FROM folders WHERE role IN ('sent', 'drafts'));
          UPDATE messages SET auth_verdict = NULL, auth_detail = NULL

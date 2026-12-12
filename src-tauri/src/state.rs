@@ -237,8 +237,8 @@ impl AppState {
         }
         let conn = db::open(&dir, &Zeroizing::new(*b"sobre-demo-mailbox-not-a-secret!"))?;
         crate::demo::seed(&conn)?;
-        *self.db.lock().unwrap() = Some(conn);
         self.demo.store(true, std::sync::atomic::Ordering::Relaxed);
+        *self.db.lock().unwrap() = Some(conn);
         self.emit(Event::Reset);
         Ok(())
     }

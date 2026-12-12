@@ -24,6 +24,7 @@ use crate::{
 };
 
 pub const HOST: &str = "127.0.0.1";
+pub const PASSPHRASE: &str = "only for tests";
 
 #[derive(Clone)]
 pub struct Message {
@@ -100,6 +101,9 @@ pub struct Contents {
     pub sent: Vec<(Vec<String>, String)>,
     /// What SMTP answers to commands starting with this; nothing hangs up.
     pub smtp_answer: Option<(&'static str, &'static str)>,
+    /// Keeps mail waiting for its final answer, and says so in `smtp_held`.
+    pub smtp_hold: bool,
+    pub smtp_held: bool,
 }
 
 impl Contents {
@@ -302,6 +306,16 @@ async fn serve_smtp(tcp: TcpStream, contents: Arc<Mutex<Contents>>) {
                     return;
                 }
             }
+            loop {
+                {
+                    let mut c = contents.lock().unwrap();
+                    c.smtp_held = c.smtp_hold;
+                    if !c.smtp_hold {
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
             reply = match answer("the end of DATA") {
                 Some("") => return,
                 Some(forced) => forced,
@@ -478,7 +492,7 @@ impl Client {
     pub fn new(server: &FakeServer) -> Self {
         let dir = db::temp_dir("client");
         let state = Arc::new(AppState::new(dir.clone()).unwrap());
-        state.create_with_passphrase("only for tests").unwrap();
+        state.create_with_passphrase(PASSPHRASE).unwrap();
         let events: Arc<Mutex<Vec<Event>>> = Arc::default();
         let sink = events.clone();
         state.set_sink(Arc::new(move |event| sink.lock().unwrap().push(event)));
