@@ -350,7 +350,7 @@ pub async fn run_pending(state: &AppState, account: &Account, conn: &mut Conn) -
                 state.with_db(|c| match op {
                     // The next sync shows the flags the server has.
                     Op::Flag { .. } => store::finish_op(c, id),
-                    _ => store::fail_op(c, id, &why, true),
+                    _ => store::fail_op(c, id, &imap::refusal(&why), true),
                 })?;
                 state.emit(Event::MailChanged {
                     account_id: account.id,

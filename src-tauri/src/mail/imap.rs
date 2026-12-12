@@ -101,7 +101,7 @@ pub async fn connect(host: &str, port: u16, user: &str, login: &Login) -> Result
     .map_err(|e| match e {
         async_imap::error::Error::No(ref why) if !is_temporary(why) => anyhow!(SignInRejected {
             host: host.to_string(),
-            reason: e.to_string(),
+            reason: refusal(why),
         }),
         e => anyhow!("sign-in to {host} failed: {e}"),
     })?;
@@ -116,6 +116,16 @@ pub async fn connect(host: &str, port: u16, user: &str, login: &Login) -> Result
         idling,
         synced_inbox: None,
     })
+}
+
+/// async-imap reports refusals as `code: None, info: Some("text")`.
+pub fn refusal(reported: &str) -> String {
+    let quoted = reported
+        .split_once("info: Some(")
+        .and_then(|(_, rest)| rest.strip_suffix(')'));
+    quoted
+        .and_then(|text| serde_json::from_str(text).ok())
+        .unwrap_or_else(|| reported.to_string())
 }
 
 fn is_temporary(refusal: &str) -> bool {
@@ -305,6 +315,17 @@ mod tests {
         assert_eq!(role_from_name("[Gmail]/Spam"), "junk");
         assert_eq!(role_from_name("Deleted Items"), "trash");
         assert_eq!(role_from_name("Projects/2026"), "other");
+    }
+
+    #[test]
+    fn refusals_are_readable() {
+        let reported = format!(
+            "code: {:?}, info: {:?}",
+            None::<()>,
+            Some("say \"no\" (Failure)")
+        );
+        assert_eq!(refusal(&reported), "say \"no\" (Failure)");
+        assert_eq!(refusal("no trash folder"), "no trash folder");
     }
 
     #[test]
