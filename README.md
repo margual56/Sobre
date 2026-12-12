@@ -85,7 +85,12 @@ wrong choice.
 - **Drafts** are saved while you write, in the Drafts folder of your account.
 - **A signature per account**, swapped when you change the sender.
 - **One-click unsubscribe** when a newsletter offers it.
-- **Runs in the background** with a tray icon and new-mail notifications.
+- **Undo** for sending, archiving, deleting and reporting spam, for about ten
+  seconds.
+- **Sends when it can.** Without a connection, outgoing mail waits and leaves
+  when the network is back.
+- **Runs in the background** with a tray icon and new-mail notifications that
+  open the message. The icon shows when mail stops arriving.
 - **Light and dark themes.**
 
 ## Privacy and security
