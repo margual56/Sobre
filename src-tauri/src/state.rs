@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{atomic::AtomicBool, Arc, Mutex},
     time::Instant,
 };
 
@@ -65,7 +65,9 @@ pub struct AppState {
     pub verify_slots: Arc<Semaphore>,
     pub temp_files: Mutex<Vec<PathBuf>>,
     pub tray_problem: Mutex<Option<String>>,
-    demo: std::sync::atomic::AtomicBool,
+    pub window_busy: AtomicBool,
+    pub compose_when_loaded: AtomicBool,
+    demo: AtomicBool,
     pub compose_drafts: Mutex<HashMap<u32, serde_json::Value>>,
     pub opened_pgp: Mutex<HashMap<[u8; 32], Arc<crate::pgp::Opened>>>,
     pub pgp_turn: tokio::sync::Mutex<()>,
@@ -93,6 +95,8 @@ impl AppState {
             opened_pgp: Mutex::default(),
             pgp_turn: Default::default(),
             tray_problem: Mutex::default(),
+            window_busy: Default::default(),
+            compose_when_loaded: Default::default(),
             demo: Default::default(),
             sink: Mutex::new(None),
         })
@@ -177,6 +181,10 @@ impl AppState {
         let conn = db::open(&self.data_dir, &key)?;
         self.install(conn, config.mode);
         Ok(())
+    }
+
+    pub fn has_tray(&self) -> bool {
+        self.tray_problem.lock().unwrap().is_none()
     }
 
     pub fn is_demo(&self) -> bool {

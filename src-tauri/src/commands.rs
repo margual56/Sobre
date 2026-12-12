@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{atomic::Ordering, Arc};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -868,21 +868,7 @@ pub fn open_compose_window(app: AppHandle, state: Shared, draft: serde_json::Val
     static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
     let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     state.compose_drafts.lock().unwrap().insert(id, draft);
-    let token = state.token.clone();
-    let nav_app = app.clone();
-    tauri::WebviewWindowBuilder::new(
-        &app,
-        format!("compose-{id}"),
-        tauri::WebviewUrl::App(format!("compose?draft={id}").into()),
-    )
-    .title("New message")
-    .inner_size(760.0, 640.0)
-    .min_inner_size(480.0, 360.0)
-    .incognito(true)
-    .on_navigation(move |url| crate::allow_navigation(&nav_app, &token, url))
-    .build()
-    .map(|_| ())
-    .map_err(|e| {
+    crate::window::create_compose(&app, id).map_err(|e| {
         state.compose_drafts.lock().unwrap().remove(&id);
         e.to_string()
     })
@@ -891,6 +877,17 @@ pub fn open_compose_window(app: AppHandle, state: Shared, draft: serde_json::Val
 #[tauri::command]
 pub fn take_compose_draft(state: Shared, id: u32) -> Cmd<Option<serde_json::Value>> {
     Ok(state.compose_drafts.lock().unwrap().remove(&id))
+}
+
+/// The window is not unloaded while it holds unfinished work.
+#[tauri::command]
+pub fn set_window_busy(state: Shared, busy: bool) {
+    state.window_busy.store(busy, Ordering::Relaxed);
+}
+
+#[tauri::command]
+pub fn take_pending_compose(state: Shared) -> bool {
+    state.compose_when_loaded.swap(false, Ordering::Relaxed)
 }
 
 #[tauri::command]

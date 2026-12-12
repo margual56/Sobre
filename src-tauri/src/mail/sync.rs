@@ -15,7 +15,7 @@ use crate::{
         self,
         store::{self, Account, Folder, NewMessage},
     },
-    pgp,
+    memory, pgp,
     state::{AppState, Event, SyncCmd},
     trust::{self, blocklist},
 };
@@ -151,6 +151,7 @@ async fn session(
 
     loop {
         status(state, account.id, "idle", "");
+        memory::return_unused();
         conn.session.select("INBOX").await?;
         let (back, wake) = wait(conn, rx).await?;
         conn = back;

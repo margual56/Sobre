@@ -54,11 +54,20 @@ reqwest = { version = "0.13.5", default-features = false, features = ["rustls", 
 sha2 = "0.11.0"
 rustls = "0.23.45"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+webkit2gtk = { version = "2", features = ["v2_34"] }
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
 [profile.release]
-# thin LTO and parallel codegen: a slightly larger binary for a much shorter build
-lto = "thin"
-opt-level = 3
+lto = "fat"
+codegen-units = 1
+opt-level = "s"
 panic = "abort"
 strip = true
+
+[profile.release.package.libsqlite3-sys]
+opt-level = 3
+
+[profile.release.package.aws-lc-sys]
+opt-level = 3

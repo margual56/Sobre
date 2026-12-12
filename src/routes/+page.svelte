@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { actions, app, refreshStatus, startCompose, startListening, step, toast } from "$lib/app.svelte";
+  import { api } from "$lib/api";
   import { errorText } from "$lib/format";
   import UpdatePopup from "$lib/components/UpdatePopup.svelte";
   import TrayWarning from "$lib/components/TrayWarning.svelte";
@@ -21,10 +22,13 @@
     try {
       await startListening();
       await refreshStatus();
+      if (app.stage === "ready" && (await api.takePendingCompose())) void startCompose("new");
     } catch (e) {
       toast(errorText(e));
     }
   });
+
+  $effect(() => void api.setWindowBusy(!!app.compose || !!app.dialog));
 
   function drag(e: PointerEvent) {
     if (dragging) listWidth = Math.min(Math.max(e.clientX, 260), window.innerWidth - 360);

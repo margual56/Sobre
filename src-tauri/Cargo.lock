@@ -4709,6 +4709,7 @@ dependencies = [
  "hickory-resolver",
  "keyring",
  "lettre",
+ "libc",
  "log",
  "mail-auth",
  "mail-parser",
@@ -4732,6 +4733,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "url",
+ "webkit2gtk",
  "zeroize",
 ]
 
