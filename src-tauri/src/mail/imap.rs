@@ -194,11 +194,10 @@ pub fn read_flags<'a>(flags: impl Iterator<Item = Flag<'a>>) -> Flags {
 /// Move messages, falling back to copy + delete on servers without MOVE.
 pub async fn move_uids(conn: &mut Conn, uids: &[u32], target: &str) -> Result<()> {
     let set = uid_set(uids);
-    let target = quote(target);
     if conn.can_move {
-        conn.session.uid_mv(&set, &target).await?;
+        conn.session.uid_mv(&set, target).await?;
     } else {
-        conn.session.uid_copy(&set, &target).await?;
+        conn.session.uid_copy(&set, target).await?;
         delete_uids(conn, uids).await?;
     }
     Ok(())
@@ -219,11 +218,6 @@ pub async fn delete_uids(conn: &mut Conn, uids: &[u32]) -> Result<()> {
     Ok(())
 }
 
-/// Quote a mailbox name for use as a command argument.
-pub fn quote(name: &str) -> String {
-    format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -237,9 +231,9 @@ mod tests {
         assert_eq!(role_from_name("Projects/2026"), "other");
     }
 
+    // async-imap already quotes the folder name.
     #[test]
-    fn quoting_and_sets() {
-        assert_eq!(quote("My \"odd\" box"), "\"My \\\"odd\\\" box\"");
+    fn uid_sets() {
         assert_eq!(uid_set(&[3, 5, 9]), "3,5,9");
     }
 }
