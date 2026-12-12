@@ -1,6 +1,7 @@
 <script lang="ts">
   import { getVersion } from "@tauri-apps/api/app";
   import { ChartColumn, HardDriveDownload, Signature, Trash2, X } from "@lucide/svelte";
+  import { groupedFingerprint } from "$lib/format";
   import { api, type InstallStatus, type PgpStatus, type Settings } from "$lib/api";
   import { app, applyTheme, ask, attempt, loadEverything, loadMessages, refreshStatus, toast } from "$lib/app.svelte";
 
@@ -56,12 +57,11 @@
     signature = current;
   }
   async function saveSignature(id: number) {
-    const saved = await attempt(async () => {
+    await attempt(async () => {
       await api.setSignature(id, signature);
       app.accounts = await api.accounts();
-      return true;
+      signing = null;
     });
-    if (saved) signing = null;
   }
 
   let keys = $state<Record<number, PgpStatus>>({});
@@ -205,7 +205,7 @@
       {#each app.accounts as a}
         {@const own = keys[a.id]?.own_key}
         <div class="item">
-          <span class="selectable">{a.email}<br /><span class="muted">{own ? own.fingerprint.replace(/(.{4})(?=.)/g, "$1 ") : "No key"}</span></span>
+          <span class="selectable">{a.email}<br /><span class="muted">{own ? groupedFingerprint(own.fingerprint) : "No key"}</span></span>
           {#if own}<button class="btn small" onclick={() => exportKey(a.email)}>Save public key…</button>
           {:else}<button class="btn small" disabled={working} onclick={() => createKey(a.id)}>{working ? "Creating…" : "Create key"}</button>{/if}
         </div>

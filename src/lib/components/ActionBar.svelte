@@ -5,6 +5,7 @@
   } from "@lucide/svelte";
   import { api } from "$lib/api";
   import { actions, app, attempt, isUnread, loadMessages, selectedRow, startCompose } from "$lib/app.svelte";
+  import { domainOf } from "$lib/services";
 
   const roles = [
     ["inbox", "Inbox"], ["sent", "Sent"], ["drafts", "Drafts"], ["archive", "Archive"], ["junk", "Spam"], ["trash", "Trash"],
@@ -87,7 +88,7 @@
         <button class="backdrop" aria-label="Close menu" onclick={() => (blockMenu = false)}></button>
         <div class="menu">
           <button onclick={() => { blockMenu = false; void actions.block(false); }}>Block <b>{sender}</b></button>
-          <button onclick={() => { blockMenu = false; void actions.block(true); }}>Block everyone at <b>{sender.split("@")[1]}</b></button>
+          <button onclick={() => { blockMenu = false; void actions.block(true); }}>Block everyone at <b>{domainOf(sender)}</b></button>
         </div>
       {/if}
     </span>

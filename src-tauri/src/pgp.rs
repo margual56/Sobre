@@ -782,23 +782,6 @@ mod tests {
         (Home(dir.clone()), Gpg::with_home(dir))
     }
 
-    fn account(email: &str) -> Account {
-        Account {
-            id: 1,
-            email: email.into(),
-            display_name: "Ana".into(),
-            imap_host: String::new(),
-            imap_port: 993,
-            smtp_host: String::new(),
-            smtp_port: 465,
-            smtp_starttls: false,
-            username: String::new(),
-            auth_kind: "password".into(),
-            oauth_provider: None,
-            signature: String::new(),
-        }
-    }
-
     const TEXT: &str = "Hola señor,  \nFrom here on: it's a secret.\n\n-- \nAna";
 
     fn message(gpg: &Gpg, protection: &Protection) -> Vec<u8> {
@@ -808,7 +791,7 @@ mod tests {
             body: TEXT.into(),
             ..Default::default()
         };
-        smtp::build_protected(&account("ana@example.com"), &draft, gpg, protection)
+        smtp::build_protected(&Account::sample("ana@example.com"), &draft, gpg, protection)
             .unwrap()
             .formatted()
     }

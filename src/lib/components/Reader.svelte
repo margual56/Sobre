@@ -2,7 +2,7 @@
   import { BadgeCheck, BellOff, Download, ExternalLink, ImageOff, KeyRound, Lock, Paperclip, PenLine, ShieldX, TriangleAlert } from "@lucide/svelte";
   import { api } from "$lib/api";
   import { app, ask, attempt, editDraft, open, toast } from "$lib/app.svelte";
-  import { fileSize, longDate, senderLabel, shortDate } from "$lib/format";
+  import { fileSize, groupedFingerprint, longDate, senderLabel, shortDate } from "$lib/format";
   import AuthBadge from "./AuthBadge.svelte";
   import Avatar from "./Avatar.svelte";
 
@@ -75,11 +75,10 @@
     toast(`Imported the key of ${names.join(", ")}.`);
     await reopen();
   }
-  const fingerprint = (f: string) => f.replace(/(.{4})(?=.)/g, "$1 ");
   async function verifyKey() {
     const signature = detail?.pgp?.signature;
     if (!signature) return;
-    const question = `Compare this fingerprint with the one ${signature.signer} gives you in person or by phone, not by email:\n\n${fingerprint(signature.fingerprint)}\n\nAre they the same?`;
+    const question = `Compare this fingerprint with the one ${signature.signer} gives you in person or by phone, not by email:\n\n${groupedFingerprint(signature.fingerprint)}\n\nAre they the same?`;
     if (!(await ask(question, "They are the same"))) return;
     await attempt(async () => {
       await api.pgpMarkVerified(signature.fingerprint);

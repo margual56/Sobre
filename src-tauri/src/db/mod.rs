@@ -60,6 +60,16 @@ pub fn open(data_dir: &Path, key: &DbKey) -> Result<Connection> {
     Ok(conn)
 }
 
+#[cfg(test)]
+pub fn temporary() -> (Connection, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(format!(
+        "sobre-test-{}",
+        key::to_hex(&key::random_bytes::<6>())
+    ));
+    let conn = open(&dir, &zeroize::Zeroizing::new(key::random_bytes::<32>())).unwrap();
+    (conn, dir)
+}
+
 /// Add a column that databases from older versions do not have yet.
 fn add_column(conn: &Connection, table: &str, name: &str, definition: &str) -> Result<()> {
     let exists: bool = conn.query_row(

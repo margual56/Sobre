@@ -84,15 +84,7 @@ pub fn save(
         envelope: &envelope,
     };
     if let Some(id) = store::insert_message(conn, &new)? {
-        let summary = parse::summary(&msg);
-        store::store_body(
-            conn,
-            id,
-            raw,
-            &summary.preview,
-            summary.has_attachments,
-            &summary.text,
-        )?;
+        store::store_body(conn, id, raw, &parse::summary(&msg))?;
     }
     let op = Op::SaveDraft {
         message_id: message_id.clone(),
@@ -168,18 +160,13 @@ pub fn load(conn: &Connection, account_id: i64, raw: &[u8], files: Vec<String>) 
 mod tests {
     use super::*;
     use crate::{
-        db::{self, key, store::ListQuery},
+        db::{self, store::ListQuery},
         pgp::Gpg,
     };
-    use zeroize::Zeroizing;
 
     #[test]
     fn drafts_are_saved_replaced_and_read_back() {
-        let dir = std::env::temp_dir().join(format!(
-            "sobre-drafts-{}",
-            key::to_hex(&key::random_bytes::<6>())
-        ));
-        let conn = db::open(&dir, &Zeroizing::new(key::random_bytes::<32>())).unwrap();
+        let (conn, dir) = db::temporary();
         crate::demo::seed(&conn).unwrap();
         let account = store::accounts(&conn).unwrap().remove(0);
         let listed = || {

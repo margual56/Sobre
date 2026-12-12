@@ -119,16 +119,7 @@ pub fn build_protected(
     {
         bail!("add at least one recipient");
     }
-    let mut builder = headers(account, draft)?;
-    for to in draft.to.iter().filter(|a| !a.trim().is_empty()) {
-        builder = builder.to(mailbox(to)?);
-    }
-    for cc in draft.cc.iter().filter(|a| !a.trim().is_empty()) {
-        builder = builder.cc(mailbox(cc)?);
-    }
-    for bcc in draft.bcc.iter().filter(|a| !a.trim().is_empty()) {
-        builder = builder.bcc(mailbox(bcc)?);
-    }
+    let builder = recipients(headers(account, draft)?, draft, false)?;
     let content = gpg.protect(content(draft, draft.markdown)?, protection)?;
     Ok(builder.multipart(content)?)
 }
@@ -146,18 +137,10 @@ pub fn build_draft(
         .email
         .parse()
         .map_err(|e| anyhow!("account address is invalid: {e}"))?;
-    let mut builder = headers(account, draft)?
+    let builder = headers(account, draft)?
         .keep_bcc()
         .envelope(Envelope::new(None, vec![own])?);
-    for to in draft.to.iter().filter_map(|a| mailbox(a).ok()) {
-        builder = builder.to(to);
-    }
-    for cc in draft.cc.iter().filter_map(|a| mailbox(a).ok()) {
-        builder = builder.cc(cc);
-    }
-    for bcc in draft.bcc.iter().filter_map(|a| mailbox(a).ok()) {
-        builder = builder.bcc(bcc);
-    }
+    let mut builder = recipients(builder, draft, true)?;
     for (name, value, on) in [
         (FORMAT_HEADER, "markdown", draft.markdown),
         (SIGN_HEADER, "yes", draft.sign),
@@ -179,6 +162,29 @@ pub fn build_draft(
     };
     let content = gpg.protect(content(draft, false)?, &protection)?;
     Ok(builder.multipart(content)?)
+}
+
+fn recipients(
+    mut builder: MessageBuilder,
+    draft: &Draft,
+    skip_invalid: bool,
+) -> Result<MessageBuilder> {
+    type Add = fn(MessageBuilder, Mailbox) -> MessageBuilder;
+    let fields = [
+        (&draft.to, MessageBuilder::to as Add),
+        (&draft.cc, MessageBuilder::cc),
+        (&draft.bcc, MessageBuilder::bcc),
+    ];
+    for (addresses, add) in fields {
+        for address in addresses.iter().filter(|a| !a.trim().is_empty()) {
+            match mailbox(address) {
+                Ok(mailbox) => builder = add(builder, mailbox),
+                Err(_) if skip_invalid => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(builder)
 }
 
 fn headers(account: &Account, draft: &Draft) -> Result<MessageBuilder> {
@@ -283,23 +289,6 @@ mod tests {
     use super::*;
     use crate::mail::parse;
 
-    fn account() -> Account {
-        Account {
-            id: 1,
-            email: "me@example.org".into(),
-            display_name: "Marcos".into(),
-            imap_host: "imap.example.org".into(),
-            imap_port: 993,
-            smtp_host: "smtp.example.org".into(),
-            smtp_port: 465,
-            smtp_starttls: false,
-            username: "me@example.org".into(),
-            auth_kind: "password".into(),
-            oauth_provider: None,
-            signature: String::new(),
-        }
-    }
-
     #[test]
     fn builds_a_threaded_markdown_reply() {
         let draft = Draft {
@@ -313,7 +302,9 @@ mod tests {
             references: Some("<root@example.com>".into()),
             ..Default::default()
         };
-        let raw = build(&account(), &draft).unwrap().formatted();
+        let raw = build(&Account::sample("me@example.org"), &draft)
+            .unwrap()
+            .formatted();
         let msg = parse::parse(&raw).unwrap();
         let env = parse::envelope(&msg);
         assert_eq!(env.from.addr, "me@example.org");
@@ -344,7 +335,9 @@ mod tests {
             attachments: vec![path.to_string_lossy().into_owned()],
             ..Default::default()
         };
-        let raw = build(&account(), &draft).unwrap().formatted();
+        let raw = build(&Account::sample("me@example.org"), &draft)
+            .unwrap()
+            .formatted();
         let msg = parse::parse(&raw).unwrap();
         let atts = parse::attachments(&msg);
         assert_eq!(atts.len(), 1);
@@ -352,7 +345,7 @@ mod tests {
         std::fs::remove_file(path).ok();
 
         assert!(build(
-            &account(),
+            &Account::sample("me@example.org"),
             &Draft {
                 subject: "x".into(),
                 ..Default::default()
@@ -360,7 +353,7 @@ mod tests {
         )
         .is_err());
         assert!(build(
-            &account(),
+            &Account::sample("me@example.org"),
             &Draft {
                 to: vec!["not an address".into()],
                 ..Default::default()

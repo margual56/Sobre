@@ -294,15 +294,7 @@ pub fn seed(conn: &Connection) -> Result<()> {
         let Some(id) = store::insert_message(conn, &new)? else {
             continue;
         };
-        let text = parse::any_text(&msg);
-        store::store_body(
-            conn,
-            id,
-            &raw,
-            &parse::preview(&text),
-            !parse::attachments(&msg).is_empty(),
-            &text,
-        )?;
+        store::store_body(conn, id, &raw, &parse::summary(&msg))?;
         if let Some(verdict) = s.verdict {
             store::set_auth(
                 conn,

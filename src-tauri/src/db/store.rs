@@ -3,7 +3,7 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 
 use super::{now, threads};
-use crate::mail::parse::{Contact, Envelope};
+use crate::mail::parse::{Contact, Envelope, Summary};
 
 /// Messages that exist only here, such as a draft waiting to be uploaded, are
 /// numbered from this value so that they never collide with the server's UIDs.
@@ -24,6 +24,26 @@ pub struct Account {
     pub oauth_provider: Option<String>,
     #[serde(default)]
     pub signature: String,
+}
+
+#[cfg(test)]
+impl Account {
+    pub fn sample(email: &str) -> Self {
+        Self {
+            id: 1,
+            email: email.into(),
+            display_name: "Ana".into(),
+            imap_host: "imap.example.org".into(),
+            imap_port: 993,
+            smtp_host: "smtp.example.org".into(),
+            smtp_port: 465,
+            smtp_starttls: false,
+            username: email.into(),
+            auth_kind: "password".into(),
+            oauth_provider: None,
+            signature: String::new(),
+        }
+    }
 }
 
 const ACCOUNT_COLS: &str = "id, email, display_name, imap_host, imap_port, smtp_host, smtp_port, \
@@ -549,14 +569,7 @@ pub fn set_flags(
     )? > 0)
 }
 
-pub fn store_body(
-    conn: &Connection,
-    id: i64,
-    raw: &[u8],
-    preview: &str,
-    has_attachments: bool,
-    text: &str,
-) -> Result<()> {
+pub fn store_body(conn: &Connection, id: i64, raw: &[u8], summary: &Summary) -> Result<()> {
     conn.execute(
         "INSERT INTO bodies (message_id, raw) VALUES (?1, ?2)
          ON CONFLICT (message_id) DO UPDATE SET raw = excluded.raw",
@@ -564,10 +577,10 @@ pub fn store_body(
     )?;
     conn.execute(
         "UPDATE messages SET preview = ?2, has_attachments = ?3 WHERE id = ?1",
-        params![id, preview, has_attachments],
+        params![id, summary.preview, summary.has_attachments],
     )?;
     // Cap what goes in the index; nobody searches for the tail of a 2 MB newsletter.
-    let indexed: String = text.chars().take(20_000).collect();
+    let indexed: String = summary.text.chars().take(20_000).collect();
     conn.execute(
         "UPDATE messages_fts SET body = ?2 WHERE rowid = ?1",
         params![id, indexed],
@@ -755,39 +768,12 @@ pub fn cache_blob(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::{key, open};
-    use zeroize::Zeroizing;
-
-    pub fn test_db() -> (Connection, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!(
-            "sobre-store-{}",
-            key::to_hex(&key::random_bytes::<6>())
-        ));
-        let conn = open(&dir, &Zeroizing::new(key::random_bytes::<32>())).unwrap();
-        (conn, dir)
-    }
-
-    fn sample_account() -> Account {
-        Account {
-            id: 0,
-            email: "me@example.org".into(),
-            display_name: "Me".into(),
-            imap_host: "imap.example.org".into(),
-            imap_port: 993,
-            smtp_host: "smtp.example.org".into(),
-            smtp_port: 465,
-            smtp_starttls: false,
-            username: "me@example.org".into(),
-            auth_kind: "password".into(),
-            oauth_provider: None,
-            signature: String::new(),
-        }
-    }
+    use crate::db::temporary;
 
     #[test]
     fn replies_are_grouped_into_conversations() {
-        let (conn, dir) = test_db();
-        let acc = insert_account(&conn, &sample_account()).unwrap();
+        let (conn, dir) = temporary();
+        let acc = insert_account(&conn, &Account::sample("me@example.org")).unwrap();
         let roles = [("INBOX", "inbox"), ("Sent", "sent"), ("Trash", "trash")];
         sync_folders(&conn, acc, &roles.map(|(n, r)| (n.into(), r.into()))).unwrap();
         let folder = |role: &str| folder_by_role(&conn, acc, role).unwrap().unwrap().id;
@@ -883,8 +869,8 @@ mod tests {
 
     #[test]
     fn messages_round_trip_search_and_cascade() {
-        let (conn, dir) = test_db();
-        let acc = insert_account(&conn, &sample_account()).unwrap();
+        let (conn, dir) = temporary();
+        let acc = insert_account(&conn, &Account::sample("me@example.org")).unwrap();
         set_signature(&conn, acc, "Marcos").unwrap();
         assert_eq!(account(&conn, acc).unwrap().unwrap().signature, "Marcos");
         sync_folders(
@@ -936,9 +922,11 @@ mod tests {
             &conn,
             id,
             b"raw",
-            "preview text",
-            true,
-            "the pineapple shipment arrives monday",
+            &Summary {
+                preview: "preview text".into(),
+                has_attachments: true,
+                text: "the pineapple shipment arrives monday".into(),
+            },
         )
         .unwrap();
         assert_eq!(body(&conn, id).unwrap().unwrap(), b"raw");

@@ -1,6 +1,7 @@
 import { listen } from "@tauri-apps/api/event";
 import { api, type Theme, type Account, type BackendEvent, type Folder, type KeyMode, type MessageDetail, type MessageRow, type Stage } from "./api";
 import { errorText } from "./format";
+import { domainOf } from "./services";
 
 export interface ComposeInit {
   accountId: number | null;
@@ -225,13 +226,13 @@ export function step(delta: number) {
 }
 
 /** Remove the selected message or conversation from view and pick its neighbour. */
-async function removeSelected(action: (ids: number[]) => Promise<unknown>) {
+async function moveSelected(role: Parameters<typeof api.move>[1]) {
   const row = selectedRow();
   if (!row) return;
   const i = app.messages.indexOf(row);
   const neighbour = app.messages[i + 1] ?? app.messages[i - 1] ?? null;
   const done = await attempt(async () => {
-    await action(await targets(row));
+    await api.move(await targets(row), role);
     return true;
   });
   if (!done) return;
@@ -257,14 +258,14 @@ export const actions = {
       row.flagged = !row.flagged;
       await api.setFlag([row.id], "flagged", row.flagged);
     }),
-  remove: () => removeSelected((ids) => api.move(ids, "trash")),
-  archive: () => removeSelected((ids) => api.move(ids, "archive")),
-  spam: () => removeSelected((ids) => api.move(ids, "junk")),
-  notSpam: () => removeSelected((ids) => api.move(ids, "inbox")),
+  remove: () => moveSelected("trash"),
+  archive: () => moveSelected("archive"),
+  spam: () => moveSelected("junk"),
+  notSpam: () => moveSelected("inbox"),
   block: async (domain: boolean) => {
     const row = app.detail?.row ?? selectedRow();
     if (!row) return;
-    const pattern = domain ? row.from_addr.slice(row.from_addr.lastIndexOf("@") + 1) : row.from_addr;
+    const pattern = domain ? domainOf(row.from_addr) : row.from_addr;
     const blocked = await attempt(() => api.block(pattern));
     if (blocked) {
       toast(`Blocked ${blocked}. Its mail now goes to Spam.`);

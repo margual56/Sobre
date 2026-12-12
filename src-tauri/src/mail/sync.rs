@@ -423,10 +423,10 @@ async fn load_older(
 
 /// Store a freshly fetched body and everything derived from it.
 pub fn process_body(state: &Arc<AppState>, account: &Account, id: i64, raw: &[u8]) -> Result<()> {
-    let s = parse::parse(raw)
+    let summary = parse::parse(raw)
         .map(|m| parse::summary(&m))
         .unwrap_or_default();
-    state.with_db(|c| store::store_body(c, id, raw, &s.preview, s.has_attachments, &s.text))?;
+    state.with_db(|c| store::store_body(c, id, raw, &summary))?;
     state.emit(Event::MessageUpdated { id });
     spawn_verify(state.clone(), account.clone(), id, raw.to_vec());
     Ok(())

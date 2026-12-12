@@ -37,4 +37,6 @@ export function hueFor(text: string): number {
   return h % 360;
 }
 
+export const groupedFingerprint = (fingerprint: string): string => fingerprint.replace(/(.{4})(?=.)/g, "$1 ");
+
 export const errorText = (e: unknown): string => (typeof e === "string" ? e : e instanceof Error ? e.message : String(e));
