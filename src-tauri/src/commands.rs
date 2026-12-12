@@ -578,7 +578,11 @@ pub fn sync_now(state: Shared) -> Cmd<()> {
 
 #[tauri::command]
 pub fn account_troubles(state: Shared) -> HashMap<i64, String> {
-    state.troubles.lock().unwrap().clone()
+    let troubles = state.troubles.lock().unwrap();
+    troubles
+        .iter()
+        .map(|(id, t)| (*id, t.text.clone()))
+        .collect()
 }
 
 #[tauri::command]

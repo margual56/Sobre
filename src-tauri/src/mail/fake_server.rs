@@ -554,7 +554,12 @@ impl Client {
     }
 
     pub fn saw(&self, wanted: impl Fn(&Event) -> bool) -> bool {
-        self.events.lock().unwrap().iter().any(wanted)
+        self.count(wanted) > 0
+    }
+
+    pub fn count(&self, wanted: impl Fn(&Event) -> bool) -> usize {
+        let events = self.events.lock().unwrap();
+        events.iter().filter(|e| wanted(e)).count()
     }
 
     pub fn list(&self, role: &str) -> Vec<MessageRow> {

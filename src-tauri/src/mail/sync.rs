@@ -21,7 +21,7 @@ use crate::{
         store::{self, Account, Folder, NewMessage},
     },
     memory, pgp,
-    state::{AppState, Event, SyncCmd},
+    state::{AppState, Event, SyncCmd, Trouble},
     trust::{self, blocklist},
 };
 
@@ -67,17 +67,20 @@ fn status(state: &AppState, account_id: i64, s: &str, detail: impl Into<String>)
 }
 
 fn report_trouble(state: &AppState, account_id: i64, error: &anyhow::Error) {
-    let problem = format!("{error:#}");
+    let trouble = Trouble {
+        text: format!("{error:#}"),
+        sign_in: error.is::<SignInRejected>(),
+    };
     let known = state
         .troubles
         .lock()
         .unwrap()
-        .insert(account_id, problem.clone());
-    if known.as_ref() != Some(&problem) {
+        .insert(account_id, trouble.clone());
+    if known.as_ref() != Some(&trouble) {
         state.emit(Event::Trouble {
             account_id,
-            problem: Some(problem),
-            sign_in: known.is_none() && error.is::<SignInRejected>(),
+            problem: Some(trouble.text),
+            sign_in: trouble.sign_in && !known.is_some_and(|k| k.sign_in),
         });
     }
 }
@@ -854,6 +857,26 @@ mod tests {
         retry();
         client.until("the all-clear", || !troubled()).await;
         assert!(client.saw(|e| matches!(e, Event::Trouble { problem: None, .. })));
+    }
+
+    #[tokio::test]
+    async fn a_revoked_password_is_noticed_after_other_trouble() {
+        let server = FakeServer::start().await;
+        let client = Client::new(&server);
+        let report = |e: anyhow::Error| report_trouble(&client.state, client.account.id, &e);
+        let notices = || client.count(|e| matches!(e, Event::Trouble { sign_in: true, .. }));
+        let rejected = |reason: &str| {
+            SignInRejected {
+                host: "example.invalid".into(),
+                reason: reason.into(),
+            }
+            .into()
+        };
+        report(anyhow!("no network"));
+        assert_eq!(notices(), 0);
+        report(rejected("wrong password"));
+        report(rejected("still wrong"));
+        assert_eq!(notices(), 1);
     }
 
     const DAY: i64 = 86_400;

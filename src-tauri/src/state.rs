@@ -45,6 +45,7 @@ pub enum Event {
     Trouble {
         account_id: i64,
         problem: Option<String>,
+        /// The server has just begun to reject the password.
         sign_in: bool,
     },
     Queued {
@@ -59,6 +60,13 @@ pub enum Event {
     ThemeChanged,
     Locked,
     Reset,
+}
+
+/// Why an account gets no mail.
+#[derive(Clone, PartialEq)]
+pub struct Trouble {
+    pub text: String,
+    pub sign_in: bool,
 }
 
 pub enum SyncCmd {
@@ -83,7 +91,7 @@ pub struct AppState {
     pub verify_slots: Arc<Semaphore>,
     pub temp_files: Mutex<Vec<PathBuf>>,
     pub tray_problem: Mutex<Option<String>>,
-    pub troubles: Mutex<HashMap<i64, String>>,
+    pub troubles: Mutex<HashMap<i64, Trouble>>,
     pub search_turn: AtomicU64,
     pub outbox_changed: Notify,
     /// The text of encrypted mail in the outbox, to edit it again.
