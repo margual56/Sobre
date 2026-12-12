@@ -19,8 +19,7 @@
   --shadow: 0 8px 30px rgb(0 0 0 / 0.16);
   font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
 }
-/* Dark palette: by system preference unless the user chose light, or always
-   when the user chose dark. Keep the two blocks identical. */
+/* Keep the two dark blocks identical. */
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
     --bg: #161618;

@@ -75,9 +75,7 @@ fn page(body: &str, mail_css: &str, classes: &str) -> String {
     )
 }
 
-/// Build the full document shown in the reader iframe.
 pub fn render(parts: &BodyParts, view: View, opts: &SanitizeOptions, dark: bool) -> Rendered {
-    // HTML mail assumes a white page; only our own renderings follow the theme.
     let own = if dark { "own dark" } else { "own" };
     let plain = |text: &str, kind| Rendered {
         kind,
@@ -108,7 +106,7 @@ pub fn render(parts: &BodyParts, view: View, opts: &SanitizeOptions, dark: bool)
                 }
             }
             RenderKind::Markdown => {
-                // Markdown may embed raw HTML, so it takes the same path as HTML mail.
+                // Markdown may embed raw HTML.
                 let clean = sanitize_html(&markdown_to_html(parts.text.unwrap_or("")), opts);
                 Rendered {
                     kind: RenderKind::Markdown,

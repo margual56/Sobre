@@ -102,7 +102,6 @@ const DONE_PAGE: &str = "<!doctype html><meta charset=utf-8><title>Signed in</ti
 <body style=\"font:16px system-ui;margin:15vh auto;max-width:28em;text-align:center\">\
 <h2>You are signed in</h2><p>You can close this tab and return to the mail app.</p>";
 
-/// Wait for the browser to come back to the loopback listener with `code` and `state`.
 async fn receive_redirect(listener: TcpListener, expected_state: &str) -> Result<String> {
     loop {
         let (mut socket, _) = listener.accept().await?;
@@ -144,7 +143,6 @@ async fn receive_redirect(listener: TcpListener, expected_state: &str) -> Result
     }
 }
 
-/// Run the interactive flow. `open_browser` is handed the URL to show the user.
 pub async fn authorize(
     http: &reqwest::Client,
     provider_name: &str,
@@ -210,7 +208,6 @@ pub async fn refresh(
     token_request(http, p.token_url, &pairs).await
 }
 
-/// SASL XOAUTH2 initial response, before base64.
 pub fn xoauth2(user: &str, access_token: &str) -> String {
     format!("user={user}\x01auth=Bearer {access_token}\x01\x01")
 }

@@ -4,12 +4,14 @@ use anyhow::{bail, Result};
 
 use crate::{
     db::store::{self, MessageRow},
-    mail::ops::{self, Op},
+    mail::{
+        drafts,
+        ops::{self, Op},
+    },
     state::{AppState, Event},
     trust::blocklist,
 };
 
-/// Group messages by (account, folder name) so each group becomes one command.
 fn grouped(state: &AppState, ids: &[i64]) -> Result<BTreeMap<(i64, String), Vec<MessageRow>>> {
     let mut groups: BTreeMap<(i64, String), Vec<MessageRow>> = BTreeMap::new();
     state.with_db(|c| {
@@ -55,7 +57,14 @@ pub fn set_flag(state: &AppState, ids: &[i64], flag: &str, on: bool) -> Result<(
             }
             Ok(())
         })?;
-        let uids = rows.iter().map(|r| r.uid).collect();
+        let uids: Vec<u32> = rows
+            .iter()
+            .filter(|r| !r.is_local())
+            .map(|r| r.uid)
+            .collect();
+        if uids.is_empty() {
+            continue;
+        }
         ops::enqueue(
             state,
             *account_id,
@@ -76,7 +85,22 @@ pub fn move_messages(state: &AppState, ids: &[i64], role: &str) -> Result<()> {
         bail!("cannot move to {role}");
     }
     let groups = grouped(state, ids)?;
+    for row in groups.values().flatten().filter(|r| r.is_local()) {
+        if role != "trash" {
+            bail!("this draft has not been uploaded yet");
+        }
+        if let Some(message_id) = state
+            .with_db(|c| store::message_extra(c, row.id))?
+            .and_then(|e| e.message_id)
+        {
+            drafts::discard(state, row.account_id, &message_id)?;
+        }
+    }
     for ((account_id, folder), rows) in &groups {
+        let rows: Vec<&MessageRow> = rows.iter().filter(|r| !r.is_local()).collect();
+        if rows.is_empty() {
+            continue;
+        }
         let has_target = state
             .with_db(|c| store::folder_by_role(c, *account_id, role))?
             .is_some();
@@ -98,7 +122,6 @@ pub fn move_messages(state: &AppState, ids: &[i64], role: &str) -> Result<()> {
                 to_role: role.into(),
             }
         };
-        // The rows reappear under the target folder on the next sync.
         let local: Vec<i64> = rows.iter().map(|r| r.id).collect();
         state.with_db(|c| store::delete_messages(c, &local))?;
         ops::enqueue(state, *account_id, &op)?;
@@ -107,7 +130,6 @@ pub fn move_messages(state: &AppState, ids: &[i64], role: &str) -> Result<()> {
     Ok(())
 }
 
-/// Block an address or domain and sweep its mail out of every inbox.
 pub fn block_sender(state: &AppState, pattern: &str) -> Result<String> {
     let Some(pattern) = blocklist::normalize(pattern) else {
         bail!("not an address or domain")
@@ -132,7 +154,7 @@ pub fn block_sender(state: &AppState, pattern: &str) -> Result<String> {
         let rows: Vec<(i64, String)> = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
         Ok(rows.into_iter().filter(|(_, addr)| blocklist::is_blocked(&[pattern.as_str()], addr)).map(|(id, _)| id).collect::<Vec<_>>())
     })?;
-    // Accounts without a Junk folder keep the mail; the block still applies to new arrivals where possible.
+    // Without a Junk folder the mail stays where it is.
     move_messages(state, &ids, "junk").ok();
     Ok(pattern)
 }

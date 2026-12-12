@@ -44,7 +44,7 @@
             {/if}
           </tbody>
         </table>
-        {#if firstTime}<p class="muted">First message you have received from this address.</p>{/if}
+        {#if firstTime}<p class="muted">No earlier mail from this address is stored on this computer.</p>{/if}
       {/if}
     </div>
   {/if}

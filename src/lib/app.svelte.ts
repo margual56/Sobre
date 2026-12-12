@@ -1,6 +1,7 @@
 import { listen } from "@tauri-apps/api/event";
-import { api, type Theme, type Account, type BackendEvent, type Folder, type KeyMode, type MessageDetail, type MessageRow, type Stage } from "./api";
+import { api, type Theme, type Account, type BackendEvent, type Folder, type KeyMode, type MessageDetail, type MessageRow, type ServerMatches, type Stage } from "./api";
 import { errorText } from "./format";
+import { domainOf } from "./services";
 
 export interface ComposeInit {
   accountId: number | null;
@@ -11,11 +12,18 @@ export interface ComposeInit {
   inReplyTo: string | null;
   references: string | null;
   replyToId: number | null;
-  // Carried over when a draft moves to its own window.
   bcc?: string;
+  quote?: string;
   markdown?: boolean;
   files?: string[];
+  draftId?: string | null;
+  unsaved?: boolean;
+  sign?: boolean;
+  encrypt?: boolean;
+  quotesEncrypted?: boolean;
 }
+
+const PAGE = 200;
 
 export const app = $state({
   stage: "loading" as Stage,
@@ -28,22 +36,25 @@ export const app = $state({
   messages: [] as MessageRow[],
   selectedId: null as number | null,
   detail: null as MessageDetail | null,
+  conversation: [] as MessageRow[],
+  grouped: true,
   detailError: "",
   loadingDetail: false,
   filter: { accountId: null as number | null, role: "inbox", folderId: null as number | null, search: "" },
+  listLimit: PAGE,
+  serverMatches: null as ServerMatches | null,
+  searchingServer: false,
   sync: {} as Record<number, { state: string; detail: string }>,
   toast: "",
   compose: null as ComposeInit | null,
   dialog: null as null | "settings" | "account" | "stats",
   link: null as string | null,
   theme: "system" as Theme,
-  /** Whether the effective theme is dark, after resolving `system`. */
   dark: false,
   question: null as null | { text: string; ok: string; answer: (yes: boolean) => void },
 });
 
-/** Ask a yes/no question in the app's own dialog. The webview's `confirm()`
- *  is not usable here: it returns at once without waiting for an answer. */
+// The webview's confirm() returns at once without waiting for an answer.
 export function ask(text: string, ok = "OK"): Promise<boolean> {
   return new Promise((resolve) => {
     app.question = {
@@ -66,10 +77,11 @@ export function applyTheme(theme: Theme) {
   else document.documentElement.dataset.theme = theme;
 }
 
-/** Read the saved theme; only possible once the store is unlocked. */
-export async function loadTheme() {
+export async function loadDisplay() {
   try {
-    applyTheme((await api.settings()).theme);
+    const settings = await api.settings();
+    applyTheme(settings.theme);
+    app.grouped = settings.conversations;
   } catch {
     applyTheme("system");
   }
@@ -88,7 +100,6 @@ export function toast(text: string) {
   toastTimer = setTimeout(() => (app.toast = ""), 5000);
 }
 
-/** Run an action and surface any failure instead of losing it. */
 export async function attempt<T>(work: () => Promise<T>): Promise<T | undefined> {
   try {
     return await work();
@@ -106,7 +117,7 @@ export async function refreshStatus() {
   app.demo = status.demo;
   app.trayProblem = status.tray_problem;
   if (status.stage === "ready") {
-    await loadTheme();
+    await loadDisplay();
     await loadEverything();
   }
 }
@@ -120,70 +131,151 @@ export async function loadEverything() {
 
 let listToken = 0;
 
+const listQuery = (offset: number, limit: number) => ({
+  account_id: app.filter.accountId,
+  folder_id: app.filter.folderId,
+  role: app.filter.role,
+  search: app.filter.search.trim() || null,
+  found: app.serverMatches?.ids ?? [],
+  conversations: app.grouped,
+  offset,
+  limit,
+});
+
 export async function loadMessages() {
   const token = ++listToken;
-  const rows = await api.messages({
-    account_id: app.filter.accountId,
-    folder_id: app.filter.folderId,
-    role: app.filter.role,
-    search: app.filter.search.trim() || null,
-    limit: 500,
-  });
+  const rows = await api.messages(listQuery(0, app.listLimit));
   if (token !== listToken) return;
   app.messages = rows;
   if (app.selectedId !== null && !rows.some((r) => r.id === app.selectedId)) {
-    app.selectedId = null;
-    app.detail = null;
+    const thread = app.detail?.row.thread;
+    const row = app.grouped ? rows.find((r) => r.thread === thread) : undefined;
+    app.selectedId = row?.id ?? null;
+    if (!row) app.detail = null;
+    else if (row.folder_role === "drafts") return open(row.id);
+  }
+  if (app.detail) await loadConversation(app.detail.row.id);
+}
+
+let loadingMore = false;
+
+export async function showMore() {
+  if (loadingMore || app.messages.length < app.listLimit) return;
+  loadingMore = true;
+  const token = listToken;
+  try {
+    const rows = await api.messages(listQuery(app.messages.length, PAGE));
+    if (token !== listToken) return;
+    const shown = new Set(app.messages.map((m) => m.id));
+    app.listLimit += PAGE;
+    app.messages.push(...rows.filter((r) => !shown.has(r.id)));
+  } finally {
+    loadingMore = false;
+  }
+}
+
+let searchToken = 0;
+let searchTimer: ReturnType<typeof setTimeout> | undefined;
+
+async function searchServer(token: number) {
+  const { accountId, folderId, search } = app.filter;
+  try {
+    const matches = await api.searchServer(accountId, folderId, search.trim());
+    if (token !== searchToken) return;
+    app.serverMatches = matches;
+    await loadMessages();
+  } catch (e) {
+    if (token === searchToken) toast(errorText(e));
+  } finally {
+    if (token === searchToken) app.searchingServer = false;
+  }
+}
+
+function resetSearch() {
+  searchToken++;
+  clearTimeout(searchTimer);
+  app.listLimit = PAGE;
+  app.serverMatches = null;
+  app.searchingServer = false;
+}
+
+export async function applyFilter() {
+  resetSearch();
+  const token = searchToken;
+  app.searchingServer = app.filter.search.trim().length > 2 && !app.demo;
+  if (app.searchingServer) searchTimer = setTimeout(() => searchServer(token), 600);
+  await loadMessages();
+}
+
+async function loadConversation(id: number) {
+  const rows = app.grouped ? await api.conversation(id) : [];
+  if (app.detail?.row.id === id) app.conversation = rows;
+}
+
+let openToken = 0;
+
+export async function open(id: number) {
+  const token = ++openToken;
+  app.detailError = "";
+  app.link = null;
+  app.loadingDetail = true;
+  try {
+    const detail = await api.message(id);
+    if (token !== openToken) return;
+    app.detail = detail;
+    await loadConversation(id);
+    if (!detail.row.seen) {
+      for (const row of [...app.messages, ...app.conversation]) {
+        if (row.id === id) row.seen = true;
+        if (row.folder_id === detail.row.folder_id && row.thread === detail.row.thread && row.thread_unread > 0) row.thread_unread -= 1;
+      }
+      await api.setFlag([id], "seen", true);
+    }
+  } catch (e) {
+    if (token === openToken) {
+      app.detail = null;
+      app.detailError = errorText(e);
+    }
+  } finally {
+    if (token === openToken) app.loadingDetail = false;
   }
 }
 
 export async function select(id: number | null) {
   app.selectedId = id;
+  if (id !== null) return open(id);
+  openToken++;
+  app.detail = null;
   app.detailError = "";
   app.link = null;
-  if (id === null) {
-    app.detail = null;
-    return;
-  }
-  app.loadingDetail = true;
-  try {
-    const detail = await api.message(id);
-    if (app.selectedId !== id) return;
-    app.detail = detail;
-    if (!detail.row.seen) {
-      const row = app.messages.find((m) => m.id === id);
-      if (row) row.seen = true;
-      await api.setFlag([id], "seen", true);
-    }
-  } catch (e) {
-    if (app.selectedId === id) {
-      app.detail = null;
-      app.detailError = errorText(e);
-    }
-  } finally {
-    if (app.selectedId === id) app.loadingDetail = false;
-  }
+  app.loadingDetail = false;
+}
+
+export const isUnread = (row: MessageRow) => !row.seen || (showsConversations() && row.thread_unread > 0);
+
+export const showsConversations = () => app.grouped && !app.filter.search.trim();
+
+async function targets(row: MessageRow): Promise<number[]> {
+  return showsConversations() ? api.conversationIds(row.id) : [row.id];
 }
 
 export function selectedRow(): MessageRow | null {
   return app.messages.find((m) => m.id === app.selectedId) ?? null;
 }
 
-/** Move the selection by one row; used after deleting and by j/k. */
 export function step(delta: number) {
   const i = app.messages.findIndex((m) => m.id === app.selectedId);
   const next = app.messages[i < 0 ? 0 : i + delta];
   if (next) void select(next.id);
 }
 
-/** Remove the selected message from view and pick its neighbour. */
-async function removeSelected(action: (id: number) => Promise<unknown>) {
+async function moveSelected(role: Parameters<typeof api.move>[1]) {
   const row = selectedRow();
   if (!row) return;
   const i = app.messages.indexOf(row);
   const neighbour = app.messages[i + 1] ?? app.messages[i - 1] ?? null;
   const done = await attempt(async () => {
-    await action(row.id);
+    await api.move(await targets(row), role);
     return true;
   });
   if (!done) return;
@@ -196,8 +288,11 @@ export const actions = {
     attempt(async () => {
       const row = selectedRow();
       if (!row) return;
-      row.seen = !row.seen;
-      await api.setFlag([row.id], "seen", row.seen);
+      const seen = isUnread(row);
+      const ids = seen ? await targets(row) : [row.id];
+      row.seen = seen;
+      row.thread_unread = seen ? 0 : 1;
+      await api.setFlag(ids, "seen", seen);
     }),
   toggleStar: () =>
     attempt(async () => {
@@ -206,14 +301,14 @@ export const actions = {
       row.flagged = !row.flagged;
       await api.setFlag([row.id], "flagged", row.flagged);
     }),
-  remove: () => removeSelected((id) => api.move([id], "trash")),
-  archive: () => removeSelected((id) => api.move([id], "archive")),
-  spam: () => removeSelected((id) => api.move([id], "junk")),
-  notSpam: () => removeSelected((id) => api.move([id], "inbox")),
+  remove: () => moveSelected("trash"),
+  archive: () => moveSelected("archive"),
+  spam: () => moveSelected("junk"),
+  notSpam: () => moveSelected("inbox"),
   block: async (domain: boolean) => {
-    const row = selectedRow();
+    const row = app.detail?.row ?? selectedRow();
     if (!row) return;
-    const pattern = domain ? row.from_addr.slice(row.from_addr.lastIndexOf("@") + 1) : row.from_addr;
+    const pattern = domain ? domainOf(row.from_addr) : row.from_addr;
     const blocked = await attempt(() => api.block(pattern));
     if (blocked) {
       toast(`Blocked ${blocked}. Its mail now goes to Spam.`);
@@ -232,21 +327,29 @@ function quoted(text: string): string {
   return text.trimEnd().split("\n").map((line) => (line.startsWith(">") ? ">" + line : "> " + line)).join("\n");
 }
 
+export function signatureBlock(accountId: number | null): string {
+  const text = app.accounts.find((a) => a.id === accountId)?.signature ?? "";
+  return text.trim() ? `\n\n-- \n${text}` : "";
+}
+
 export async function startCompose(kind: "new" | "reply" | "replyAll" | "forward") {
   const detail = app.detail;
   if (kind === "new" || !detail) {
-    app.compose = { accountId: app.filter.accountId ?? app.accounts[0]?.id ?? null, to: "", cc: "", subject: "", body: "", inReplyTo: null, references: null, replyToId: null };
+    const accountId = app.filter.accountId ?? app.accounts[0]?.id ?? null;
+    app.compose = { accountId, to: "", cc: "", subject: "", body: "", quote: "", inReplyTo: null, references: null, replyToId: null };
     return;
   }
   const { row, extra } = detail;
   const text = (await attempt(() => api.quoteText(row.id))) ?? "";
   const when = new Date(row.date * 1000).toLocaleString();
   const who = row.from_name ? `${row.from_name} <${row.from_addr}>` : row.from_addr;
+  const encrypted = detail.pgp?.encrypted ?? false;
+  const secrecy = { sign: encrypted, encrypt: encrypted, quotesEncrypted: encrypted };
   const bare = row.subject.replace(/^((re|fwd?|rv|fw)\s*:\s*)+/i, "");
 
   if (kind === "forward") {
     const header = `---------- Forwarded message ----------\nFrom: ${who}\nDate: ${when}\nSubject: ${row.subject}\nTo: ${extra.to.map((c) => c.addr).join(", ")}\n\n`;
-    app.compose = { accountId: row.account_id, to: "", cc: "", subject: `Fwd: ${bare}`, body: `\n\n${header}${text}`, inReplyTo: null, references: null, replyToId: null };
+    app.compose = { accountId: row.account_id, to: "", cc: "", subject: `Fwd: ${bare}`, body: "", quote: `\n\n${header}${text}`, inReplyTo: null, references: null, replyToId: null, ...secrecy };
     return;
   }
   const mine = ownAddresses();
@@ -257,11 +360,18 @@ export async function startCompose(kind: "new" | "reply" | "replyAll" | "forward
     to: primary,
     cc: [...new Set(others)].join(", "),
     subject: `Re: ${bare}`,
-    body: `\n\nOn ${when}, ${who} wrote:\n${quoted(text)}\n`,
+    body: "",
+    quote: `\n\nOn ${when}, ${who} wrote:\n${quoted(text)}\n`,
     inReplyTo: extra.message_id,
     references: extra.references,
     replyToId: row.id,
+    ...secrecy,
   };
+}
+
+export async function editDraft(id: number) {
+  const init = await attempt(() => api.openDraft<ComposeInit>(id));
+  if (init) app.compose = init;
 }
 
 let reloadTimer: ReturnType<typeof setTimeout> | undefined;
@@ -285,9 +395,9 @@ export async function startListening() {
         break;
       case "message_updated":
         scheduleReload();
-        if (payload.id === app.selectedId && app.detail && !app.detail.auth) {
+        if (payload.id === app.detail?.row.id && !app.detail.auth) {
           void api.message(payload.id).then((d) => {
-            if (app.selectedId === payload.id) app.detail = d;
+            if (app.detail?.row.id === payload.id) app.detail = d;
           });
         }
         break;
@@ -295,13 +405,12 @@ export async function startListening() {
         app.sync[payload.account_id] = { state: payload.state, detail: payload.detail };
         break;
       case "theme_changed":
-        void loadTheme();
+        void loadDisplay();
         break;
       case "sent":
         toast("Message sent.");
         break;
       case "reset":
-        // Another mailbox is behind the window now; forget everything shown.
         app.messages = [];
         app.detail = null;
         app.selectedId = null;
@@ -309,6 +418,7 @@ export async function startListening() {
         app.dialog = null;
         app.sync = {};
         app.filter = { accountId: null, role: "inbox", folderId: null, search: "" };
+        resetSearch();
         void refreshStatus();
         break;
       case "locked":

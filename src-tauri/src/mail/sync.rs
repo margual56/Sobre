@@ -1,8 +1,13 @@
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::{
+    collections::HashSet,
+    sync::{atomic::Ordering, Arc},
+    time::Duration,
+};
 
 use anyhow::{anyhow, Result};
 use async_imap::extensions::idle::IdleResponse;
 use futures::TryStreamExt;
+use serde::Serialize;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 
 use super::{
@@ -15,20 +20,19 @@ use crate::{
         self,
         store::{self, Account, Folder, NewMessage},
     },
+    memory, pgp,
     state::{AppState, Event, SyncCmd},
     trust::{self, blocklist},
 };
 
-/// Messages fetched per folder on first sync; older ones load on demand.
-const INITIAL_WINDOW: usize = 500;
-const OLDER_PAGE: usize = 200;
-/// Bodies up to this size are fetched ahead of time.
+const SEARCH_PAGE: usize = 200;
 const PREFETCH_MAX: u32 = 256 * 1024;
 const HEADER_CHUNK: usize = 100;
 const BODY_CHUNK: usize = 10;
+// Scattered UIDs make long FETCH commands.
+const FLAG_CHUNK: usize = 500;
 
 pub fn start(state: &Arc<AppState>, account_id: i64) {
-    // The demo account does not exist anywhere.
     if state.is_demo() {
         return;
     }
@@ -73,7 +77,6 @@ async fn run_account(state: Arc<AppState>, account_id: i64, mut rx: UnboundedRec
                 status(&state, account_id, "error", format!("{e:#}"));
             }
         }
-        // Wait before reconnecting, but wake at once if the user asks.
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(backoff)) => backoff = (backoff * 2).min(300),
             cmd = rx.recv() => match cmd {
@@ -90,7 +93,6 @@ enum Wake {
     Cmd(SyncCmd),
 }
 
-/// Sit in IDLE (or sleep, on servers without it) until something happens.
 async fn wait(conn: Conn, rx: &mut UnboundedReceiver<SyncCmd>) -> Result<(Conn, Wake)> {
     if !conn.can_idle {
         let wake = tokio::select! {
@@ -103,6 +105,8 @@ async fn wait(conn: Conn, rx: &mut UnboundedReceiver<SyncCmd>) -> Result<(Conn, 
         session,
         can_move,
         can_idle,
+        is_gmail,
+        can_send_literals,
     } = conn;
     let mut idle = session.idle();
     idle.init().await?;
@@ -123,9 +127,22 @@ async fn wait(conn: Conn, rx: &mut UnboundedReceiver<SyncCmd>) -> Result<(Conn, 
             session,
             can_move,
             can_idle,
+            is_gmail,
+            can_send_literals,
         },
         wake,
     ))
+}
+
+async fn connect(state: &Arc<AppState>, account: &Account) -> Result<Conn> {
+    let login = login_for(state, account).await?;
+    imap::connect(
+        &account.imap_host,
+        account.imap_port,
+        &account.username,
+        &login,
+    )
+    .await
 }
 
 async fn session(
@@ -134,23 +151,17 @@ async fn session(
     rx: &mut UnboundedReceiver<SyncCmd>,
 ) -> Result<()> {
     status(state, account.id, "connecting", "");
-    let login = login_for(state, account).await?;
-    let mut conn = imap::connect(
-        &account.imap_host,
-        account.imap_port,
-        &account.username,
-        &login,
-    )
-    .await?;
+    let mut conn = connect(state, account).await?;
 
     status(state, account.id, "syncing", "");
-    let folders = imap::list_folders(&mut conn.session).await?;
+    let folders = imap::list_folders(&mut conn).await?;
     state.with_db(|c| store::sync_folders(c, account.id, &folders))?;
     ops::run_pending(state, account, &mut conn).await?;
     full_pass(state, account, &mut conn, false).await?;
 
     loop {
         status(state, account.id, "idle", "");
+        memory::return_unused();
         conn.session.select("INBOX").await?;
         let (back, wake) = wait(conn, rx).await?;
         conn = back;
@@ -160,12 +171,6 @@ async fn session(
                 conn.session.logout().await.ok();
                 return Ok(());
             }
-            Wake::Cmd(SyncCmd::LoadOlder(folder_id)) => {
-                if let Some(folder) = state.with_db(|c| store::folder(c, folder_id))? {
-                    load_older(state, account, &mut conn, &folder).await?;
-                    backfill_bodies(state, account, &mut conn, &folder, 50).await?;
-                }
-            }
             Wake::NewData => {
                 ops::run_pending(state, account, &mut conn).await?;
                 if let Some(inbox) =
@@ -174,6 +179,9 @@ async fn session(
                     sync_folder(state, account, &mut conn, &inbox, true).await?;
                     backfill_bodies(state, account, &mut conn, &inbox, 50).await?;
                 }
+            }
+            Wake::Cmd(SyncCmd::Flush) => {
+                ops::run_pending(state, account, &mut conn).await?;
             }
             Wake::Timeout | Wake::Cmd(SyncCmd::Poke) => {
                 ops::run_pending(state, account, &mut conn).await?;
@@ -200,14 +208,20 @@ async fn full_pass(
     Ok(())
 }
 
+struct Arrival {
+    uid: u32,
+    from: String,
+    subject: String,
+}
+
 async fn fetch_headers(
     state: &Arc<AppState>,
     account: &Account,
     conn: &mut Conn,
     folder: &Folder,
     uids: &[u32],
-) -> Result<Vec<(String, String)>> {
-    let blocked = state.with_db(store::blocked)?;
+    blocked: &[String],
+) -> Result<Vec<Arrival>> {
     let junk = state.with_db(|c| store::folder_by_role(c, account.id, "junk"))?;
     let mut arrived = Vec::new();
     let mut to_junk = Vec::new();
@@ -217,7 +231,7 @@ async fn fetch_headers(
             .session
             .uid_fetch(
                 imap::uid_set(chunk),
-                "(UID FLAGS RFC822.SIZE BODY.PEEK[HEADER])",
+                "(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER])",
             )
             .await?
             .try_collect()
@@ -234,7 +248,7 @@ async fn fetch_headers(
                 let envelope = parse::envelope(&msg);
                 if folder.role == "inbox"
                     && junk.is_some()
-                    && blocklist::is_blocked(&blocked, &envelope.from.addr)
+                    && blocklist::is_blocked(blocked, &envelope.from.addr)
                 {
                     to_junk.push(uid);
                     continue;
@@ -248,15 +262,20 @@ async fn fetch_headers(
                     seen: flags.seen,
                     flagged: flags.flagged,
                     answered: flags.answered,
+                    received: f.internal_date().map_or(envelope.date, |d| d.timestamp()),
                     envelope: &envelope,
                 };
                 if store::insert_message(c, &new)?.is_some() && !flags.seen {
-                    let who = if envelope.from.name.is_empty() {
+                    let from = if envelope.from.name.is_empty() {
                         envelope.from.addr.clone()
                     } else {
                         envelope.from.name.clone()
                     };
-                    arrived.push((who, envelope.subject.clone()));
+                    arrived.push(Arrival {
+                        uid,
+                        from,
+                        subject: envelope.subject.clone(),
+                    });
                 }
             }
             tx.commit()?;
@@ -269,7 +288,14 @@ async fn fetch_headers(
     Ok(arrived)
 }
 
-/// Bring one folder up to date: removals, new arrivals and flag changes.
+fn oldest_kept(folder: &Folder) -> i64 {
+    if folder.role == "drafts" {
+        0
+    } else {
+        store::recent_since()
+    }
+}
+
 async fn sync_folder(
     state: &Arc<AppState>,
     account: &Account,
@@ -279,7 +305,6 @@ async fn sync_folder(
 ) -> Result<()> {
     let mailbox = match conn.session.select(&folder.name).await {
         Ok(m) => m,
-        // A folder that cannot be opened is skipped, not fatal.
         Err(async_imap::error::Error::No(_)) | Err(async_imap::error::Error::Bad(_)) => {
             return Ok(())
         }
@@ -287,64 +312,237 @@ async fn sync_folder(
     };
     let validity = mailbox.uid_validity.map(i64::from);
     if folder.uidvalidity.is_some() && folder.uidvalidity != validity {
-        // UIDs were renumbered; nothing we hold can be matched to the server.
-        state.with_db(|c| store::clear_folder(c, folder.id))?;
+        state.with_db(|c| store::clear_downloaded(c, folder.id))?;
+    }
+
+    let since = oldest_kept(folder);
+    let query = format!(
+        "{} {}",
+        imap::listing_query(conn.is_gmail, &folder.role),
+        imap::since_query(since)
+    );
+    let server: HashSet<u32> = if mailbox.exists == 0 {
+        HashSet::new()
+    } else {
+        conn.session.uid_search(query).await?
+    };
+    let (local, leaving) = state.with_db(|c| {
+        Ok((
+            store::downloaded(c, folder.id)?,
+            ops::leaving(c, account.id, &folder.name)?,
+        ))
+    })?;
+    let (held, gone): (Vec<_>, Vec<_>) = local
+        .iter()
+        .filter(|m| m.received >= since)
+        .map(|m| (m.id, m.uid))
+        .partition(|(_, uid)| server.contains(uid));
+    let gone: Vec<i64> = gone.into_iter().map(|(id, _)| id).collect();
+    let mut changed = !gone.is_empty();
+    state.with_db(|c| store::delete_messages(c, &gone))?;
+
+    let known: HashSet<u32> = local.iter().map(|m| m.uid).collect();
+    let newest_known = known.iter().max().copied().unwrap_or(0);
+    let mut wanted: Vec<u32> = server
+        .into_iter()
+        .filter(|uid| !known.contains(uid) && !leaving.contains(uid))
+        .collect();
+    wanted.sort_unstable_by(|a, b| b.cmp(a));
+
+    let mut arrived = Vec::new();
+    if !wanted.is_empty() {
+        let blocked = state.with_db(store::blocked)?;
+        arrived = fetch_headers(state, account, conn, folder, &wanted, &blocked).await?;
+        arrived.retain(|a| a.uid > newest_known);
+        changed = true;
     }
     if let Some(v) = validity {
         state.with_db(|c| store::set_uidvalidity(c, folder.id, v))?;
     }
+    changed |= refresh_flags(state, conn, folder.id, &held).await?;
 
-    let server: HashSet<u32> = if mailbox.exists == 0 {
-        HashSet::new()
-    } else {
-        conn.session.uid_search("ALL").await?
-    };
-    let local = state.with_db(|c| store::local_uids(c, folder.id))?;
-    let gone: Vec<i64> = local
-        .iter()
-        .filter(|(_, uid)| !server.contains(uid))
-        .map(|(id, _)| *id)
-        .collect();
-    let mut changed = !gone.is_empty();
-    state.with_db(|c| store::delete_messages(c, &gone))?;
+    if changed {
+        state.emit(Event::MailChanged {
+            account_id: account.id,
+        });
+    }
+    let first_sync = folder.uidvalidity != validity;
+    if notify && !first_sync && folder.role == "inbox" {
+        if let Some(newest) = arrived.first() {
+            state.emit(Event::NewMail {
+                account_id: account.id,
+                from: newest.from.clone(),
+                subject: newest.subject.clone(),
+                count: arrived.len(),
+            });
+        }
+    }
+    Ok(())
+}
 
-    let kept: Vec<u32> = local
-        .iter()
-        .map(|(_, uid)| *uid)
-        .filter(|uid| server.contains(uid))
+#[derive(Default, Serialize)]
+pub struct Found {
+    ids: Vec<i64>,
+    more: bool,
+    failed: Vec<String>,
+}
+
+/// Looks on the server for what is too old to be kept here.
+pub async fn search(
+    state: &Arc<AppState>,
+    account_id: Option<i64>,
+    folder_id: Option<i64>,
+    text: &str,
+) -> Result<Found> {
+    let turn = state.search_turn.fetch_add(1, Ordering::Relaxed) + 1;
+    if state.is_demo() || store::search_terms(text).is_empty() {
+        return Ok(Found::default());
+    }
+    let folders: Vec<Folder> = state
+        .with_db(|c| store::folders(c, account_id))?
+        .into_iter()
+        .filter(|f| match folder_id {
+            Some(id) => f.id == id,
+            None => !matches!(f.role.as_str(), "junk" | "trash"),
+        })
         .collect();
-    let newest_local = kept.iter().max().copied();
-    let mut wanted: Vec<u32> = match newest_local {
-        Some(max) => server.iter().copied().filter(|uid| *uid > max).collect(),
-        None => server.iter().copied().collect(),
+    let accounts = state.with_db(store::accounts)?;
+    let searches = accounts.iter().filter_map(|account| {
+        let own: Vec<&Folder> = folders
+            .iter()
+            .filter(|f| f.account_id == account.id)
+            .collect();
+        (!own.is_empty()).then_some(async move {
+            (
+                account,
+                search_account(state, account, &own, text, turn).await,
+            )
+        })
+    });
+    let mut all = Found::default();
+    for (account, result) in futures::future::join_all(searches).await {
+        match result {
+            Ok((ids, more)) => {
+                all.ids.extend(ids);
+                all.more |= more;
+            }
+            Err(e) => {
+                log::warn!("searching account {}: {e:#}", account.id);
+                all.failed.push(account.email.clone());
+            }
+        }
+    }
+    Ok(all)
+}
+
+async fn search_account(
+    state: &Arc<AppState>,
+    account: &Account,
+    folders: &[&Folder],
+    text: &str,
+    turn: u64,
+) -> Result<(Vec<i64>, bool)> {
+    let mut conn = connect(state, account).await?;
+    let mut ids = Vec::new();
+    let mut more = false;
+    for folder in folders {
+        if state.search_turn.load(Ordering::Relaxed) != turn {
+            break;
+        }
+        more |= search_folder(state, account, &mut conn, folder, text, &mut ids).await?;
+    }
+    conn.session.logout().await.ok();
+    Ok((ids, more))
+}
+
+/// Returns whether there were too many matches to fetch them all.
+async fn search_folder(
+    state: &Arc<AppState>,
+    account: &Account,
+    conn: &mut Conn,
+    folder: &Folder,
+    text: &str,
+    ids: &mut Vec<i64>,
+) -> Result<bool> {
+    let mailbox = match conn.session.examine(&folder.name).await {
+        Ok(m) => m,
+        Err(async_imap::error::Error::No(_)) | Err(async_imap::error::Error::Bad(_)) => {
+            return Ok(false)
+        }
+        Err(e) => return Err(e.into()),
     };
-    wanted.sort_unstable_by(|a, b| b.cmp(a));
-    if newest_local.is_none() {
-        wanted.truncate(INITIAL_WINDOW);
+    let renumbered =
+        folder.uidvalidity.is_some() && folder.uidvalidity != mailbox.uid_validity.map(i64::from);
+    if mailbox.exists == 0 || renumbered {
+        return Ok(false);
     }
 
-    let first_sync = newest_local.is_none();
-    let mut arrived = Vec::new();
-    if !wanted.is_empty() {
-        arrived = fetch_headers(state, account, conn, folder, &wanted).await?;
-        changed = true;
-    }
+    let hits = conn
+        .session
+        .uid_search(imap::text_query(
+            imap::listing_query(conn.is_gmail, &folder.role),
+            &store::search_terms(text),
+            conn.can_send_literals,
+        ))
+        .await?;
 
-    if let (Some(min), Some(max)) = (kept.iter().min(), kept.iter().max()) {
+    // Regular syncs skip old mail, so it may have changed since the last search.
+    let old = state.with_db(|c| store::old_matches(c, folder.id, text))?;
+    refresh_flags(state, conn, folder.id, &old).await?;
+
+    let held: HashSet<u32> = state
+        .with_db(|c| store::downloaded(c, folder.id))?
+        .iter()
+        .map(|m| m.uid)
+        .collect();
+    let mut missing: Vec<u32> = hits.difference(&held).copied().collect();
+    missing.sort_unstable_by(|a, b| b.cmp(a));
+    let more = missing.len() > SEARCH_PAGE;
+    missing.truncate(SEARCH_PAGE);
+    fetch_headers(state, account, conn, folder, &missing, &[]).await?;
+
+    ids.extend(
+        state
+            .with_db(|c| store::downloaded(c, folder.id))?
+            .iter()
+            .filter(|m| hits.contains(&m.uid))
+            .map(|m| m.id),
+    );
+    Ok(more)
+}
+
+async fn refresh_flags(
+    state: &Arc<AppState>,
+    conn: &mut Conn,
+    folder_id: i64,
+    messages: &[(i64, u32)],
+) -> Result<bool> {
+    let mut changed = false;
+    for chunk in messages.chunks(FLAG_CHUNK) {
+        // A min:max range would cover most of "All Mail" for a Gmail archive.
+        let uids: Vec<u32> = chunk.iter().map(|(_, uid)| *uid).collect();
         let fetched: Vec<_> = conn
             .session
-            .uid_fetch(format!("{min}:{max}"), "(UID FLAGS)")
+            .uid_fetch(imap::uid_set(&uids), "(UID FLAGS)")
             .await?
             .try_collect()
             .await?;
+        let present: HashSet<u32> = fetched.iter().filter_map(|f| f.uid).collect();
+        let gone: Vec<i64> = chunk
+            .iter()
+            .filter(|(_, uid)| !present.contains(uid))
+            .map(|(id, _)| *id)
+            .collect();
+        changed |= !gone.is_empty();
         state.with_db(|c| {
             let tx = c.unchecked_transaction()?;
+            store::delete_messages(c, &gone)?;
             for f in &fetched {
                 if let Some(uid) = f.uid {
                     let flags = imap::read_flags(f.flags());
                     changed |= store::set_flags(
                         c,
-                        folder.id,
+                        folder_id,
                         uid,
                         flags.seen,
                         flags.flagged,
@@ -356,70 +554,19 @@ async fn sync_folder(
             Ok(())
         })?;
     }
-
-    if changed {
-        state.emit(Event::MailChanged {
-            account_id: account.id,
-        });
-    }
-    if notify && !first_sync && folder.role == "inbox" {
-        if let Some((from, subject)) = arrived.first().cloned() {
-            state.emit(Event::NewMail {
-                account_id: account.id,
-                from,
-                subject,
-                count: arrived.len(),
-            });
-        }
-    }
-    Ok(())
+    Ok(changed)
 }
 
-async fn load_older(
-    state: &Arc<AppState>,
-    account: &Account,
-    conn: &mut Conn,
-    folder: &Folder,
-) -> Result<()> {
-    let mailbox = conn.session.select(&folder.name).await?;
-    if mailbox.exists == 0 {
-        return Ok(());
-    }
-    let server = conn.session.uid_search("ALL").await?;
-    let local = state.with_db(|c| store::local_uids(c, folder.id))?;
-    let oldest = local.iter().map(|(_, uid)| *uid).min().unwrap_or(u32::MAX);
-    let mut older: Vec<u32> = server.into_iter().filter(|uid| *uid < oldest).collect();
-    older.sort_unstable_by(|a, b| b.cmp(a));
-    older.truncate(OLDER_PAGE);
-    if !older.is_empty() {
-        fetch_headers(state, account, conn, folder, &older).await?;
-        state.emit(Event::MailChanged {
-            account_id: account.id,
-        });
-    }
-    Ok(())
-}
-
-/// Store a freshly fetched body and everything derived from it.
 pub fn process_body(state: &Arc<AppState>, account: &Account, id: i64, raw: &[u8]) -> Result<()> {
-    let (preview, has_attachments, text) = match parse::parse(raw) {
-        Some(msg) => {
-            let text = parse::any_text(&msg);
-            (
-                parse::preview(&text),
-                !parse::attachments(&msg).is_empty(),
-                text,
-            )
-        }
-        None => Default::default(),
-    };
-    state.with_db(|c| store::store_body(c, id, raw, &preview, has_attachments, &text))?;
+    let summary = parse::parse(raw)
+        .map(|m| parse::summary(&m))
+        .unwrap_or_default();
+    state.with_db(|c| store::store_body(c, id, raw, &summary))?;
     state.emit(Event::MessageUpdated { id });
     spawn_verify(state.clone(), account.clone(), id, raw.to_vec());
     Ok(())
 }
 
-/// Check authenticity off the sync path; DNS can be slow.
 pub fn spawn_verify(state: Arc<AppState>, account: Account, id: i64, raw: Vec<u8>) {
     tokio::spawn(async move {
         match state.with_db(|c| store::message(c, id)) {
@@ -445,7 +592,6 @@ pub fn spawn_verify(state: Arc<AppState>, account: Account, id: i64, raw: Vec<u8
         }
         state.emit(Event::MessageUpdated { id });
 
-        // Optional: forged mail goes straight to Junk.
         let auto = state
             .with_db(|c| db::get_setting(c, "auto_junk_failed"))
             .ok()
@@ -469,7 +615,9 @@ async fn backfill_bodies(
     folder: &Folder,
     budget: u32,
 ) -> Result<()> {
-    let missing = state.with_db(|c| store::missing_bodies(c, folder.id, PREFETCH_MAX, budget))?;
+    let missing = state.with_db(|c| {
+        store::missing_bodies(c, folder.id, oldest_kept(folder), PREFETCH_MAX, budget)
+    })?;
     if missing.is_empty() {
         return Ok(());
     }
@@ -497,7 +645,10 @@ async fn backfill_bodies(
     Ok(())
 }
 
-/// Fetch one body right now, on its own connection, because the user opened it.
+pub async fn read_message(state: &Arc<AppState>, message_id: i64) -> Result<Arc<pgp::Opened>> {
+    pgp::readable(state, fetch_body_now(state, message_id).await?).await
+}
+
 pub async fn fetch_body_now(state: &Arc<AppState>, message_id: i64) -> Result<Vec<u8>> {
     if let Some(raw) = state.with_db(|c| store::body(c, message_id))? {
         return Ok(raw);
@@ -511,14 +662,7 @@ pub async fn fetch_body_now(state: &Arc<AppState>, message_id: i64) -> Result<Ve
     let folder = state
         .with_db(|c| store::folder(c, row.folder_id))?
         .ok_or_else(|| anyhow!("folder not found"))?;
-    let login = login_for(state, &account).await?;
-    let mut conn = imap::connect(
-        &account.imap_host,
-        account.imap_port,
-        &account.username,
-        &login,
-    )
-    .await?;
+    let mut conn = connect(state, &account).await?;
     conn.session.examine(&folder.name).await?;
     let fetched: Vec<_> = conn
         .session

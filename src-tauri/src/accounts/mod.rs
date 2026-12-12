@@ -12,10 +12,21 @@ use crate::{
 };
 use oauth::ClientCredentials;
 
-/// What a connection authenticates with.
 pub enum Login {
     Password(String),
     Bearer(String),
+}
+
+pub fn tidy_password(provider: Option<&str>, password: String) -> String {
+    let compact: String = password.chars().filter(|c| !c.is_whitespace()).collect();
+    if provider == Some("google")
+        && compact.len() == 16
+        && compact.chars().all(|c| c.is_ascii_alphabetic())
+    {
+        compact
+    } else {
+        password
+    }
 }
 
 pub fn oauth_client(state: &AppState, provider: &str) -> Result<ClientCredentials> {
@@ -32,7 +43,6 @@ pub fn oauth_client(state: &AppState, provider: &str) -> Result<ClientCredential
     })
 }
 
-/// Credentials for `account`, refreshing the OAuth access token when needed.
 pub async fn login_for(state: &AppState, account: &Account) -> Result<Login> {
     let mode = state
         .mode()
@@ -60,4 +70,20 @@ pub async fn login_for(state: &AppState, account: &Account) -> Result<Login> {
     let expiry = Instant::now() + Duration::from_secs(fresh.expires_in.unwrap_or(3600));
     tokens.insert(account.id, (fresh.access_token.clone(), expiry));
     Ok(Login::Bearer(fresh.access_token))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_passwords_lose_their_spaces() {
+        let tidy = |provider, p: &str| tidy_password(provider, p.to_string());
+        assert_eq!(
+            tidy(Some("google"), " abcd efgh\u{a0}ijkl mnop\n"),
+            "abcdefghijklmnop"
+        );
+        assert_eq!(tidy(Some("google"), "my own pass"), "my own pass");
+        assert_eq!(tidy(None, "abcd efgh ijkl mnop"), "abcd efgh ijkl mnop");
+    }
 }

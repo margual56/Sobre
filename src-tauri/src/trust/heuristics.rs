@@ -9,7 +9,6 @@ fn script_of(c: char) -> u8 {
     }
 }
 
-/// A label mixing Latin with Greek or Cyrillic is the classic homograph trick.
 pub fn is_mixed_script(domain: &str) -> bool {
     domain.split('.').any(|label| {
         let mut seen = [false; 4];
@@ -20,7 +19,6 @@ pub fn is_mixed_script(domain: &str) -> bool {
     })
 }
 
-/// An address-looking token inside a display name.
 fn address_in(text: &str) -> Option<String> {
     text.split(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | '(' | ')' | ','))
         .find(|t| {

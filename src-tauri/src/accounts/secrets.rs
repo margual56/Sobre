@@ -51,7 +51,6 @@ pub fn delete(mode: KeyMode, email: &str) -> Result<()> {
     }
 }
 
-/// Move every account secret from one home to the other.
 pub fn migrate(conn: &Connection, from: KeyMode, to: KeyMode) -> Result<()> {
     for account in store::accounts(conn)? {
         let Ok(secret) = get(conn, from, account.id, &account.email) else {

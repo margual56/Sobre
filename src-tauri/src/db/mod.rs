@@ -1,5 +1,6 @@
 pub mod key;
 pub mod store;
+pub mod threads;
 
 use std::path::{Path, PathBuf};
 
@@ -21,12 +22,11 @@ fn apply_key(conn: &Connection, pragma: &str, key: &DbKey) -> Result<()> {
     Ok(())
 }
 
-/// Open (or create) the database with `key`. A wrong key is an error.
 pub fn open(data_dir: &Path, key: &DbKey) -> Result<Connection> {
     std::fs::create_dir_all(data_dir)?;
     let conn = Connection::open(db_path(data_dir)).context("opening the database file")?;
     apply_key(&conn, "key", key)?;
-    // The first real read is what proves the key.
+    // The key is only checked on the first real read.
     if conn
         .query_row("SELECT count(*) FROM sqlite_master", [], |r| {
             r.get::<_, i64>(0)
@@ -41,6 +41,19 @@ pub fn open(data_dir: &Path, key: &DbKey) -> Result<Connection> {
     // Temporary tables and sort spills must never reach the disk in the clear.
     conn.pragma_update(None, "temp_store", "MEMORY")?;
     conn.execute_batch(SCHEMA).context("creating the schema")?;
+    add_column(&conn, "accounts", "signature", "TEXT NOT NULL DEFAULT ''")?;
+    add_column(&conn, "messages", "thread", "INTEGER")?;
+    if add_column(&conn, "messages", "received", "INTEGER NOT NULL DEFAULT 0")? {
+        conn.execute("UPDATE messages SET received = date", [])?;
+    }
+    conn.execute_batch(
+        "DROP INDEX IF EXISTS messages_by_thread;
+         DROP INDEX IF EXISTS messages_by_conversation;
+         CREATE INDEX IF NOT EXISTS messages_by_recent_conversation
+           ON messages (thread, folder_id, date, seen, message_id, received);
+         CREATE INDEX IF NOT EXISTS messages_by_uid ON messages (folder_id, uid, received)",
+    )?;
+    threads::assign_missing(&conn)?;
     conn.execute_batch(
         "UPDATE messages SET auth_verdict = NULL, auth_detail = NULL
            WHERE auth_verdict IS NOT NULL
@@ -49,6 +62,30 @@ pub fn open(data_dir: &Path, key: &DbKey) -> Result<Connection> {
            WHERE auth_verdict = 'failed' AND auth_detail LIKE '%requires its mail to be signed%';",
     )?;
     Ok(conn)
+}
+
+#[cfg(test)]
+pub fn temporary() -> (Connection, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(format!(
+        "sobre-test-{}",
+        key::to_hex(&key::random_bytes::<6>())
+    ));
+    let conn = open(&dir, &zeroize::Zeroizing::new(key::random_bytes::<32>())).unwrap();
+    (conn, dir)
+}
+
+fn add_column(conn: &Connection, table: &str, name: &str, definition: &str) -> Result<bool> {
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+        [table, name],
+        |r| r.get(0),
+    )?;
+    if !exists {
+        conn.execute_batch(&format!(
+            "ALTER TABLE {table} ADD COLUMN {name} {definition}"
+        ))?;
+    }
+    Ok(!exists)
 }
 
 pub fn rekey(conn: &Connection, new_key: &DbKey) -> Result<()> {
@@ -116,6 +153,21 @@ mod tests {
             get_setting(&conn, "marker").unwrap().as_deref(),
             Some(marker)
         );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn older_databases_get_new_columns() {
+        let dir = temp_dir("upgrade");
+        let key: DbKey = Zeroizing::new(key::random_bytes::<32>());
+        open(&dir, &key)
+            .unwrap()
+            .execute_batch("ALTER TABLE accounts DROP COLUMN signature")
+            .unwrap();
+        for _ in 0..2 {
+            let conn = open(&dir, &key).unwrap();
+            conn.prepare("SELECT signature FROM accounts").unwrap();
+        }
         std::fs::remove_dir_all(dir).ok();
     }
 

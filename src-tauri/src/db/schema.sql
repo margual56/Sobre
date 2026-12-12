@@ -16,6 +16,7 @@ CREATE TABLE IF NOT EXISTS accounts (
     auth_kind      TEXT NOT NULL,            -- 'password' | 'oauth'
     oauth_provider TEXT,                     -- 'google' | 'microsoft'
     secret         TEXT,                     -- only used in passphrase mode
+    signature      TEXT NOT NULL DEFAULT '',
     created_at     INTEGER NOT NULL
 );
 
@@ -43,6 +44,7 @@ CREATE TABLE IF NOT EXISTS messages (
     cc_json         TEXT NOT NULL DEFAULT '[]',
     reply_to        TEXT,
     date            INTEGER NOT NULL DEFAULT 0,
+    received        INTEGER NOT NULL DEFAULT 0, -- when the server got it; the Date header can lie
     size            INTEGER NOT NULL DEFAULT 0,
     seen            INTEGER NOT NULL DEFAULT 0,
     flagged         INTEGER NOT NULL DEFAULT 0,
@@ -52,10 +54,19 @@ CREATE TABLE IF NOT EXISTS messages (
     auth_results    TEXT,                    -- provider's Authentication-Results header
     auth_verdict    TEXT,                    -- verified | unverified | failed
     auth_detail     TEXT,                    -- JSON report
+    thread          INTEGER,                 -- shared by the messages of a conversation
     UNIQUE (folder_id, uid)
 );
 CREATE INDEX IF NOT EXISTS messages_by_folder_date ON messages (folder_id, date DESC);
 CREATE INDEX IF NOT EXISTS messages_by_from ON messages (from_addr);
+
+CREATE TABLE IF NOT EXISTS threads (
+    account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    message_id TEXT NOT NULL,
+    thread     INTEGER NOT NULL,
+    PRIMARY KEY (account_id, message_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS threads_by_thread ON threads (thread);
 
 CREATE TABLE IF NOT EXISTS bodies (
     message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,

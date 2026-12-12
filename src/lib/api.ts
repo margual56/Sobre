@@ -28,6 +28,7 @@ export interface Account {
   imap_host: string;
   auth_kind: string;
   oauth_provider: string | null;
+  signature: string;
 }
 
 export interface Folder {
@@ -54,6 +55,9 @@ export interface MessageRow {
   has_attachments: boolean;
   preview: string;
   auth_verdict: Verdict | null;
+  thread: number;
+  thread_count: number;
+  thread_unread: number;
 }
 
 export interface Contact {
@@ -78,6 +82,25 @@ export interface Attachment {
   size: number;
 }
 
+export interface PgpKey {
+  fingerprint: string;
+  name: string;
+  verified: boolean;
+}
+
+export interface PgpStatus {
+  available: boolean;
+  own_key: PgpKey | null;
+  missing: string[];
+  unverified: string[];
+}
+
+export interface PgpInfo {
+  encrypted: boolean;
+  error: string | null;
+  signature: { state: "good" | "other_sender" | "bad" | "unknown_key" | "invalid"; signer: string; fingerprint: string; verified: boolean } | null;
+}
+
 export interface MessageDetail {
   row: MessageRow;
   extra: {
@@ -97,6 +120,7 @@ export interface MessageDetail {
   blocked_images: number;
   deceptive_links: string[];
   unsubscribe: { method: "one_click" | "mail" | "link"; target: string } | null;
+  pgp: PgpInfo | null;
   body_url: string;
 }
 
@@ -105,6 +129,8 @@ export interface ListQuery {
   folder_id: number | null;
   role: string;
   search: string | null;
+  found: number[];
+  conversations: boolean;
   offset?: number;
   limit?: number;
 }
@@ -121,6 +147,9 @@ export interface Draft {
   references: string | null;
   attachments: string[];
   reply_to_id: number | null;
+  draft_id: string | null;
+  sign: boolean;
+  encrypt: boolean;
 }
 
 export type Theme = "system" | "light" | "dark";
@@ -131,6 +160,7 @@ export interface Settings {
   auto_junk_failed: boolean;
   autostart: boolean;
   check_updates: boolean;
+  conversations: boolean;
   theme: Theme;
 }
 
@@ -175,6 +205,12 @@ export type BackendEvent =
   | { type: "reset" }
   | { type: "locked" };
 
+export interface ServerMatches {
+  ids: number[];
+  more: boolean;
+  failed: string[];
+}
+
 export const api = {
   status: () => invoke<Status>("app_status"),
   createStore: (passphrase: string | null) => invoke<void>("create_store", { passphrase }),
@@ -191,6 +227,7 @@ export const api = {
     password: string | null;
   }) => invoke<Account>("add_account", { account }),
   accounts: () => invoke<Account[]>("list_accounts"),
+  setSignature: (id: number, signature: string) => invoke<void>("set_signature", { id, signature }),
   removeAccount: (id: number) => invoke<void>("remove_account", { id }),
   getOAuthClient: (provider: string) => invoke<OAuthClient>("get_oauth_client", { provider }),
   setOAuthClient: (client: OAuthClient) => invoke<void>("set_oauth_client", { client }),
@@ -198,6 +235,8 @@ export const api = {
   folders: () => invoke<Folder[]>("list_folders", { accountId: null }),
   messages: (query: ListQuery) => invoke<MessageRow[]>("list_messages", { query }),
   message: (id: number) => invoke<MessageDetail>("get_message", { id }),
+  conversation: (id: number) => invoke<MessageRow[]>("get_conversation", { id }),
+  conversationIds: (id: number) => invoke<number[]>("conversation_ids", { id }),
   quoteText: (id: number) => invoke<string>("quote_text", { id }),
   unsubscribe: (id: number) => invoke<string | null>("unsubscribe", { id }),
   senderIcon: (domain: string, verified: boolean) => invoke<string | null>("sender_icon", { domain, verified }),
@@ -209,7 +248,7 @@ export const api = {
   blocked: () => invoke<string[]>("list_blocked"),
   trustImages: (addr: string, trusted: boolean) => invoke<void>("trust_images", { addr, trusted }),
   syncNow: () => invoke<void>("sync_now"),
-  loadOlder: (folderId: number) => invoke<void>("load_older", { folderId }),
+  searchServer: (accountId: number | null, folderId: number | null, text: string) => invoke<ServerMatches>("search_server", { accountId, folderId, text }),
   openLink: (url: string) => invoke<void>("open_link", { url }),
 
   saveAttachment: (id: number, index: number) => invoke<string | null>("save_attachment", { id, index }),
@@ -218,6 +257,17 @@ export const api = {
   openComposeWindow: (draft: unknown) => invoke<void>("open_compose_window", { draft }),
   takeComposeDraft: <T>(id: number) => invoke<T | null>("take_compose_draft", { id }),
   closeWindow: () => invoke<void>("close_window"),
+  setWindowBusy: (busy: boolean) => invoke<void>("set_window_busy", { busy }),
+  pgpStatus: (email: string, recipients: string[]) => invoke<PgpStatus>("pgp_status", { email, recipients }),
+  pgpCreateKey: (accountId: number) => invoke<void>("pgp_create_key", { accountId }),
+  pgpImportFile: () => invoke<string[]>("pgp_import_file"),
+  pgpImportAttachment: (id: number, index: number) => invoke<string[]>("pgp_import_attachment", { id, index }),
+  pgpExportKey: (email: string) => invoke<string | null>("pgp_export_key", { email }),
+  pgpMarkVerified: (fingerprint: string) => invoke<void>("pgp_mark_verified", { fingerprint }),
+  pgpRetry: () => invoke<void>("pgp_retry"),
+  saveDraft: (draft: Draft) => invoke<string>("save_draft", { draft }),
+  discardDraft: (accountId: number, draftId: string) => invoke<void>("discard_draft", { accountId, draftId }),
+  openDraft: <T>(id: number) => invoke<T>("open_draft", { id }),
   send: (draft: Draft) => invoke<void>("send_message", { draft }),
 
   stats: () => invoke<Stats>("get_stats"),

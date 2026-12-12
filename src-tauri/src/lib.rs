@@ -6,25 +6,28 @@ pub mod demo;
 pub mod icons;
 pub mod install;
 pub mod mail;
+pub mod memory;
 pub mod net;
+pub mod pgp;
+pub mod private_file;
 pub mod render;
 pub mod state;
 pub mod trust;
 pub mod update;
+pub mod window;
 
 use std::sync::Arc;
 
 use tauri::{
     menu::{Menu, MenuItem},
     tray::TrayIconBuilder,
-    AppHandle, Emitter, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent,
+    AppHandle, Emitter, Manager, RunEvent,
 };
 use tauri_plugin_notification::NotificationExt as _;
 
 use db::key::{KeyConfig, KeyMode};
 use state::{AppState, Event};
 
-/// The tray needs an AppIndicator library that many desktops do not ship.
 pub fn tray_available() -> bool {
     if !cfg!(target_os = "linux") {
         return true;
@@ -41,14 +44,6 @@ pub fn tray_available() -> bool {
         ["libayatana-appindicator3.so.1", "libappindicator3.so.1"].map(|lib| format!("{dir}/{lib}"))
     })
     .any(|path| std::path::Path::new(&path).exists())
-}
-
-fn show_main(app: &AppHandle) {
-    if let Some(window) = app.get_webview_window("main") {
-        window.show().ok();
-        window.unminimize().ok();
-        window.set_focus().ok();
-    }
 }
 
 pub(crate) fn allow_navigation(app: &AppHandle, token: &str, url: &url::Url) -> bool {
@@ -89,16 +84,13 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         .on_menu_event(|app, event| {
             let state = app.state::<Arc<AppState>>();
             match event.id().as_ref() {
-                "open" => show_main(app),
+                "open" => window::show_main(app),
                 "check" => {
                     for (_, tx) in state.syncers.lock().unwrap().iter() {
                         tx.send(state::SyncCmd::Poke).ok();
                     }
                 }
-                "compose" => {
-                    show_main(app);
-                    app.emit("compose", ()).ok();
-                }
+                "compose" => window::compose(app),
                 "lock" => {
                     if state.mode() == Some(KeyMode::Passphrase) {
                         state.lock();
@@ -141,7 +133,7 @@ fn on_event(app: &AppHandle, state: &AppState, event: Event) {
             }
         }
         Event::Locked => {
-            // Compose windows hold decrypted text; they go when the store locks.
+            // Compose windows hold decrypted text.
             for (label, window) in app.webview_windows() {
                 if label.starts_with("compose-") {
                     window.destroy().ok();
@@ -168,6 +160,18 @@ fn on_event(app: &AppHandle, state: &AppState, event: Event) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    memory::limit_heap();
+    // Passing frames through shared memory keeps the GPU driver out of WebKit.
+    if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
+        std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("the async runtime starts");
+    tauri::async_runtime::set(runtime.handle().clone());
+
     // Several dependencies bring their own TLS backends; pick one for the process.
     rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
@@ -175,7 +179,6 @@ pub fn run() {
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
-            // `sobre --demo` while already running switches this instance over.
             if args.iter().any(|a| a == "--demo") {
                 let state = app.state::<Arc<AppState>>();
                 if !state.is_demo() {
@@ -185,7 +188,7 @@ pub fn run() {
                         .ok();
                 }
             }
-            show_main(app)
+            window::show_main(app)
         }))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
@@ -211,11 +214,14 @@ pub fn run() {
             commands::add_account,
             commands::list_accounts,
             commands::remove_account,
+            commands::set_signature,
             commands::get_oauth_client,
             commands::set_oauth_client,
             commands::list_folders,
             commands::list_messages,
             commands::unread_count,
+            commands::get_conversation,
+            commands::conversation_ids,
             commands::get_message,
             commands::sender_icon,
             commands::quote_text,
@@ -227,15 +233,26 @@ pub fn run() {
             commands::list_blocked,
             commands::trust_images,
             commands::sync_now,
-            commands::load_older,
+            commands::search_server,
             commands::open_link,
             commands::save_attachment,
             commands::open_attachment,
             commands::pick_files,
             commands::send_message,
+            commands::pgp_status,
+            commands::pgp_create_key,
+            commands::pgp_import_file,
+            commands::pgp_import_attachment,
+            commands::pgp_export_key,
+            commands::pgp_mark_verified,
+            commands::pgp_retry,
+            commands::save_draft,
+            commands::discard_draft,
+            commands::open_draft,
             commands::open_compose_window,
             commands::take_compose_draft,
             commands::close_window,
+            commands::set_window_busy,
             commands::get_stats,
             commands::clear_storage,
             commands::check_update,
@@ -268,7 +285,6 @@ pub fn run() {
                     .map_err(|e| log::error!("demo mailbox: {e:#}"))
                     .ok();
             }
-            // Wallet mode opens without asking; passphrase mode waits for the user.
             if demo {
             } else if let Ok(Some(KeyConfig {
                 mode: KeyMode::Wallet,
@@ -284,7 +300,6 @@ pub fn run() {
                 }
             }
 
-            // Why there is no tray icon, when there is none; the UI warns about it.
             let tray_problem = if !tray_available() {
                 Some("missing-library".to_string())
             } else {
@@ -295,36 +310,20 @@ pub fn run() {
             }
             let has_tray = tray_problem.is_none();
             *state.tray_problem.lock().unwrap() = tray_problem;
-            let minimized = has_tray && std::env::args().any(|a| a == "--minimized");
-            let nav_app = handle.clone();
-            let token = state.token.clone();
-            let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::default())
-                .title("Sobre")
-                .inner_size(1180.0, 760.0)
-                .min_inner_size(720.0, 420.0)
-                .visible(!minimized)
-                // No cookies, cache or storage written to disk by the webview.
-                .incognito(true)
-                .on_navigation(move |url| allow_navigation(&nav_app, &token, url))
-                .build()?;
-            let hide_target = window.clone();
-            window.on_window_event(move |event| {
-                if let WindowEvent::CloseRequested { api, .. } = event {
-                    // With a tray the app keeps running in the background.
-                    if has_tray {
-                        api.prevent_close();
-                        hide_target.hide().ok();
-                    }
-                }
-            });
+            if !(has_tray && std::env::args().any(|a| a == "--minimized")) {
+                window::create_main(&handle, window::MAIN_PAGE)?;
+            }
             Ok(())
         })
         .build(tauri::generate_context!())
         .expect("error while building the application");
 
-    app.run(|app, event| {
-        if let RunEvent::Exit = event {
-            app.state::<Arc<AppState>>().remove_temp_files();
-        }
+    app.run(|app, event| match event {
+        RunEvent::Exit => app.state::<Arc<AppState>>().remove_temp_files(),
+        // Without a code, the last window closed and the tray keeps running.
+        RunEvent::ExitRequested {
+            code: None, api, ..
+        } if app.state::<Arc<AppState>>().has_tray() => api.prevent_exit(),
+        _ => {}
     });
 }

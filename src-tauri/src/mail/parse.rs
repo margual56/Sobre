@@ -32,7 +32,7 @@ pub fn parse(raw: &[u8]) -> Option<Message<'_>> {
     MessageParser::default().parse(raw)
 }
 
-fn contacts(addr: Option<&mail_parser::Address>) -> Vec<Contact> {
+pub fn contacts(addr: Option<&mail_parser::Address>) -> Vec<Contact> {
     addr.map(|a| {
         a.iter()
             .filter_map(|x| {
@@ -46,7 +46,6 @@ fn contacts(addr: Option<&mail_parser::Address>) -> Vec<Contact> {
     .unwrap_or_default()
 }
 
-/// Value of a header by name, unfolded.
 pub fn raw_header(msg: &Message, name: &str) -> Option<String> {
     msg.headers_raw()
         .find(|(n, _)| n.eq_ignore_ascii_case(name))
@@ -74,7 +73,6 @@ pub fn envelope(msg: &Message) -> Envelope {
     }
 }
 
-/// The real HTML part, if the sender wrote one (not a conversion of the text part).
 pub fn html_body(msg: &Message) -> Option<String> {
     msg.html_bodies().find_map(|p| match &p.body {
         PartType::Html(h) => Some(h.to_string()),
@@ -82,7 +80,6 @@ pub fn html_body(msg: &Message) -> Option<String> {
     })
 }
 
-/// The real plain-text part, if any.
 pub fn text_body(msg: &Message) -> Option<String> {
     msg.text_bodies().find_map(|p| match &p.body {
         PartType::Text(t) => Some(t.to_string()),
@@ -90,7 +87,6 @@ pub fn text_body(msg: &Message) -> Option<String> {
     })
 }
 
-/// Text for previews and the search index, whatever the message is made of.
 pub fn any_text(msg: &Message) -> String {
     text_body(msg)
         .or_else(|| msg.body_text(0).map(|t| t.to_string()))
@@ -100,7 +96,6 @@ pub fn any_text(msg: &Message) -> String {
 pub fn preview(text: &str) -> String {
     let mut out = String::with_capacity(200);
     for word in text.split_whitespace() {
-        // Long runs of separators or tracking URLs add nothing to a preview.
         if word.len() > 60 || word.chars().all(|c| !c.is_alphanumeric()) {
             continue;
         }
@@ -115,11 +110,33 @@ pub fn preview(text: &str) -> String {
     out.chars().take(180).collect()
 }
 
+#[derive(Debug, Default)]
+pub struct Summary {
+    pub preview: String,
+    pub has_attachments: bool,
+    pub text: String,
+}
+
+pub fn summary(msg: &Message) -> Summary {
+    if crate::pgp::is_encrypted(msg) {
+        return Summary {
+            preview: "Encrypted message".into(),
+            ..Default::default()
+        };
+    }
+    let text = any_text(msg);
+    Summary {
+        preview: preview(&text),
+        has_attachments: !attachments(msg).is_empty(),
+        text,
+    }
+}
+
 pub fn attachments(msg: &Message) -> Vec<AttachmentMeta> {
     msg.attachments()
         .enumerate()
-        // Inline images are shown in the body, not listed.
         .filter(|(_, p)| !(p.content_id().is_some() && is_inline(p)))
+        .filter(|(_, p)| mime_of(p) != "application/pgp-signature")
         .map(|(i, p)| AttachmentMeta {
             index: i as u32,
             name: p.attachment_name().unwrap_or("attachment").to_string(),
@@ -145,7 +162,6 @@ pub fn mime_of(part: &mail_parser::MessagePart) -> String {
         .unwrap_or_else(|| "application/octet-stream".into())
 }
 
-/// Find an inline part by Content-ID.
 pub fn part_by_cid<'a>(msg: &'a Message, cid: &str) -> Option<&'a mail_parser::MessagePart<'a>> {
     let wanted = cid.trim_matches(|c| c == '<' || c == '>');
     msg.parts.iter().find(|p| {
@@ -155,7 +171,6 @@ pub fn part_by_cid<'a>(msg: &'a Message, cid: &str) -> Option<&'a mail_parser::M
     })
 }
 
-/// What the sender offers for leaving its list (RFC 2369 and RFC 8058).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ListUnsubscribe {
     pub one_click: Option<String>,
@@ -196,7 +211,6 @@ pub fn list_unsubscribe(msg: &Message) -> Option<ListUnsubscribe> {
     (out != ListUnsubscribe::default()).then_some(out)
 }
 
-/// Split a `mailto:` URL into (address, subject, body).
 pub fn parse_mailto(mailto: &str) -> Option<(String, String, String)> {
     let url = url::Url::parse(mailto).ok()?;
     if url.scheme() != "mailto" {
@@ -288,7 +302,6 @@ mod tests {
             ("leave@example.com".into(), "unsub me".into(), String::new())
         );
 
-        // Without the Post header a link is only a page to visit.
         let plain = list_unsubscribe(
             &parse(b"From: a@b.c\r\nList-Unsubscribe: <https://example.com/u>\r\n\r\nhi").unwrap(),
         )
@@ -297,7 +310,6 @@ mod tests {
             (plain.one_click, plain.link.as_deref()),
             (None, Some("https://example.com/u"))
         );
-        // One-click is never offered over plain http.
         let http = list_unsubscribe(&parse(b"From: a@b.c\r\nList-Unsubscribe: <http://example.com/u>\r\nList-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n\r\nhi").unwrap()).unwrap();
         assert!(http.one_click.is_none());
         assert!(list_unsubscribe(

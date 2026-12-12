@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { actions, app, refreshStatus, startCompose, startListening, step, toast } from "$lib/app.svelte";
+  import { api } from "$lib/api";
   import { errorText } from "$lib/format";
   import UpdatePopup from "$lib/components/UpdatePopup.svelte";
   import TrayWarning from "$lib/components/TrayWarning.svelte";
@@ -21,10 +22,13 @@
     try {
       await startListening();
       await refreshStatus();
+      if (app.stage === "ready" && location.search === "?compose") void startCompose("new");
     } catch (e) {
       toast(errorText(e));
     }
   });
+
+  $effect(() => void api.setWindowBusy(!!app.compose || !!app.dialog));
 
   function drag(e: PointerEvent) {
     if (dragging) listWidth = Math.min(Math.max(e.clientX, 260), window.innerWidth - 360);
@@ -99,7 +103,6 @@
   .right { flex: 1; min-width: 0; }
   .divider { width: 5px; margin: 0 -2px; cursor: col-resize; z-index: 1; border-left: 1px solid var(--line); margin-left: 0; }
   .divider:hover, .dragging .divider { background: var(--accent-soft); }
-  /* While resizing, the iframe must not swallow the pointer. */
   .dragging :global(iframe) { pointer-events: none; }
   .toast {
     position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%); z-index: 50; max-width: min(640px, 90vw);

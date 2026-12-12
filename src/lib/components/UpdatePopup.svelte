@@ -11,7 +11,6 @@
   let error = $state("");
 
   onMount(() => {
-    // A failed check is not worth interrupting anyone for.
     api.checkUpdate().then((found) => (update = found)).catch(() => {});
     const stop = listen<number>("update-progress", ({ payload }) => (percent = payload));
     return () => void stop.then((off) => off());

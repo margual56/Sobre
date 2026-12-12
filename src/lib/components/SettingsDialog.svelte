@@ -1,8 +1,9 @@
 <script lang="ts">
   import { getVersion } from "@tauri-apps/api/app";
-  import { ChartColumn, HardDriveDownload, Trash2, X } from "@lucide/svelte";
-  import { api, type InstallStatus, type Settings } from "$lib/api";
-  import { app, applyTheme, ask, attempt, loadEverything, refreshStatus, toast } from "$lib/app.svelte";
+  import { ChartColumn, HardDriveDownload, Signature, Trash2, X } from "@lucide/svelte";
+  import { groupedFingerprint } from "$lib/format";
+  import { api, type InstallStatus, type PgpStatus, type Settings } from "$lib/api";
+  import { app, applyTheme, ask, attempt, loadEverything, loadMessages, refreshStatus, toast } from "$lib/app.svelte";
 
   let settings = $state<Settings | null>(null);
   let blocked = $state<string[]>([]);
@@ -40,6 +41,49 @@
   }
 
   const save = () => attempt(() => api.setSettings($state.snapshot(settings!)));
+
+  async function saveGrouping() {
+    await save();
+    app.grouped = settings!.conversations;
+    app.conversation = [];
+    await attempt(loadMessages);
+  }
+
+  let editingSignatureOf = $state<number | null>(null);
+  let signature = $state("");
+  function editSignature(id: number, current: string) {
+    editingSignatureOf = editingSignatureOf === id ? null : id;
+    signature = current;
+  }
+  async function saveSignature(id: number) {
+    await attempt(async () => {
+      await api.setSignature(id, signature);
+      app.accounts = await api.accounts();
+      editingSignatureOf = null;
+    });
+  }
+
+  let keys = $state<Record<number, PgpStatus>>({});
+  async function loadKeys() {
+    for (const a of app.accounts) keys[a.id] = await api.pgpStatus(a.email, []);
+  }
+  void attempt(loadKeys);
+  async function createKey(id: number) {
+    working = true;
+    await attempt(() => api.pgpCreateKey(id));
+    await attempt(loadKeys);
+    working = false;
+  }
+  async function importKeys() {
+    const names = await attempt(api.pgpImportFile);
+    if (!names?.length) return;
+    toast(`Imported the key of ${names.join(", ")}.`);
+    await attempt(loadKeys);
+  }
+  async function exportKey(email: string) {
+    const path = await attempt(() => api.pgpExportKey(email));
+    if (path) toast(`Saved to ${path}`);
+  }
 
   async function removeAccount(id: number, email: string) {
     if (!(await ask(`Remove ${email} from this computer? Mail stays on the server.`, "Remove"))) return;
@@ -81,8 +125,19 @@
     {#each app.accounts as a}
       <div class="item">
         <span class="selectable">{a.email} <span class="muted">· {a.auth_kind === "oauth" ? "browser sign-in" : "password"}{#if app.sync[a.id]} · {app.sync[a.id].state}{/if}</span></span>
-        <button class="btn small danger" onclick={() => removeAccount(a.id, a.email)}><Trash2 size={14} />Remove</button>
+        <span class="buttons">
+          <button class="btn small" onclick={() => editSignature(a.id, a.signature)}><Signature size={14} />Signature</button>
+          <button class="btn small danger" onclick={() => removeAccount(a.id, a.email)}><Trash2 size={14} />Remove</button>
+        </span>
       </div>
+      {#if editingSignatureOf === a.id}
+        <div class="signature">
+          <!-- svelte-ignore a11y_autofocus -->
+          <textarea bind:value={signature} rows="4" autofocus placeholder="Added to the end of mail you write from this account"></textarea>
+          <button class="btn small primary" onclick={() => saveSignature(a.id)}>Save</button>
+          <button class="btn small" onclick={() => (editingSignatureOf = null)}>Cancel</button>
+        </div>
+      {/if}
       {#if app.sync[a.id]?.state === "error"}<p class="error selectable">{app.sync[a.id].detail}</p>{/if}
     {/each}
     <button class="btn small" onclick={() => (app.dialog = "account")}>Add account…</button>
@@ -97,6 +152,7 @@
           {/each}
         </div>
       </div>
+      <label class="check"><input type="checkbox" bind:checked={settings.conversations} onchange={saveGrouping} /> Group messages into conversations</label>
       <label class="check"><input type="checkbox" bind:checked={settings.notifications} onchange={save} /> Notify me about new mail</label>
       <label class="check"><input type="checkbox" bind:checked={settings.autostart} onchange={save} /> Start in the background when I log in</label>
       <label class="check"><input type="checkbox" bind:checked={settings.check_updates} onchange={save} /> Check for a new version when the app starts (AppImage only)</label>
@@ -140,6 +196,22 @@
       </div>
     {/if}
 
+    <h3>PGP</h3>
+    {#if Object.values(keys).some((k) => !k.available)}
+      <p class="muted">Install <code>gnupg</code> to sign and encrypt messages.</p>
+    {:else}
+      <p>Sign and encrypt messages with the keys in your GnuPG keyring. To write to someone encrypted, import their public key first.</p>
+      {#each app.accounts as a}
+        {@const own = keys[a.id]?.own_key}
+        <div class="item">
+          <span class="selectable">{a.email}<br /><span class="muted">{own ? groupedFingerprint(own.fingerprint) : "No key"}</span></span>
+          {#if own}<button class="btn small" onclick={() => exportKey(a.email)}>Save public key…</button>
+          {:else}<button class="btn small" disabled={working} onclick={() => createKey(a.id)}>{working ? "Creating…" : "Create key"}</button>{/if}
+        </div>
+      {/each}
+      <button class="btn small" onclick={importKeys}>Import key…</button>
+    {/if}
+
     {#if install && (install.available || install.installed)}
       <h3>Installation</h3>
       {#if install.installed}
@@ -181,6 +253,9 @@
   .x:hover { background: var(--hover); }
   .item { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 6px 0; border-bottom: 1px solid var(--line); margin-bottom: 8px; }
   .item span { min-width: 0; overflow-wrap: anywhere; }
+  .item .buttons { display: flex; gap: 6px; flex: none; }
+  .signature { margin-bottom: 12px; }
+  .signature textarea { width: 100%; resize: vertical; margin-bottom: 6px; }
   .check { display: flex; gap: 8px; align-items: center; padding: 4px 0; }
   p { margin: 8px 0; }
 </style>

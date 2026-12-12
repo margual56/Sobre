@@ -19,6 +19,6 @@
 <style>
   .top { z-index: 40; }
   .ask { width: min(420px, calc(100vw - 32px)); }
-  .ask p { margin: 0 0 18px; line-height: 1.5; }
+  .ask p { margin: 0 0 18px; line-height: 1.5; white-space: pre-line; }
   .end { justify-content: flex-end; }
 </style>

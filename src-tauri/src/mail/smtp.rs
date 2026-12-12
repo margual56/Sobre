@@ -2,7 +2,11 @@ use std::path::Path;
 
 use anyhow::{anyhow, bail, Context, Result};
 use lettre::{
-    message::{header::ContentType, Attachment, Mailbox, MultiPart, SinglePart},
+    address::Envelope,
+    message::{
+        header::{ContentTransferEncoding, ContentType, HeaderName, HeaderValue},
+        Attachment, Mailbox, MessageBuilder, MultiPart, SinglePart,
+    },
     transport::smtp::authentication::{Credentials, Mechanism},
     AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor,
 };
@@ -11,6 +15,7 @@ use serde::Deserialize;
 use crate::{
     accounts::Login,
     db::{key, store::Account},
+    pgp::{Gpg, Protection, Recipient},
     render,
 };
 
@@ -24,20 +29,27 @@ pub struct Draft {
     pub bcc: Vec<String>,
     pub subject: String,
     pub body: String,
-    /// Also send an HTML rendering of the body, treating it as markdown.
     #[serde(default)]
     pub markdown: bool,
     #[serde(default)]
     pub in_reply_to: Option<String>,
     #[serde(default)]
     pub references: Option<String>,
-    /// Paths of files to attach.
     #[serde(default)]
     pub attachments: Vec<String>,
-    /// The message being answered, to flag it afterwards.
     #[serde(default)]
     pub reply_to_id: Option<i64>,
+    #[serde(default)]
+    pub draft_id: Option<String>,
+    #[serde(default)]
+    pub sign: bool,
+    #[serde(default)]
+    pub encrypt: bool,
 }
+
+pub const FORMAT_HEADER: &str = "X-Sobre-Format";
+pub const SIGN_HEADER: &str = "X-Sobre-Sign";
+pub const ENCRYPT_HEADER: &str = "X-Sobre-Encrypt";
 
 fn mailbox(text: &str) -> Result<Mailbox> {
     text.trim()
@@ -83,6 +95,15 @@ fn message_id_token(id: &str) -> String {
 }
 
 pub fn build(account: &Account, draft: &Draft) -> Result<Message> {
+    build_protected(account, draft, &Gpg::default(), &Protection::default())
+}
+
+pub fn build_protected(
+    account: &Account,
+    draft: &Draft,
+    gpg: &Gpg,
+    protection: &Protection,
+) -> Result<Message> {
     if draft
         .to
         .iter()
@@ -92,6 +113,69 @@ pub fn build(account: &Account, draft: &Draft) -> Result<Message> {
     {
         bail!("add at least one recipient");
     }
+    let builder = recipients(headers(account, draft)?, draft, false)?;
+    let content = gpg.protect(content(draft, draft.markdown)?, protection)?;
+    Ok(builder.multipart(content)?)
+}
+
+pub fn build_draft(
+    account: &Account,
+    draft: &Draft,
+    gpg: &Gpg,
+    own_key: Option<&str>,
+) -> Result<Message> {
+    let own = account
+        .email
+        .parse()
+        .map_err(|e| anyhow!("account address is invalid: {e}"))?;
+    let builder = headers(account, draft)?
+        .keep_bcc()
+        .envelope(Envelope::new(None, vec![own])?);
+    let mut builder = recipients(builder, draft, true)?;
+    for (name, value, on) in [
+        (FORMAT_HEADER, "markdown", draft.markdown),
+        (SIGN_HEADER, "yes", draft.sign),
+        (ENCRYPT_HEADER, "yes", draft.encrypt),
+    ] {
+        if on {
+            builder = builder.raw_header(HeaderValue::new(
+                HeaderName::new_from_ascii_str(name),
+                value.into(),
+            ));
+        }
+    }
+    let protection = Protection {
+        sign_with: None,
+        encrypt_to: own_key.map(Recipient::visible).into_iter().collect(),
+    };
+    let content = gpg.protect(content(draft, false)?, &protection)?;
+    Ok(builder.multipart(content)?)
+}
+
+fn recipients(
+    mut builder: MessageBuilder,
+    draft: &Draft,
+    skip_invalid: bool,
+) -> Result<MessageBuilder> {
+    type Add = fn(MessageBuilder, Mailbox) -> MessageBuilder;
+    let fields = [
+        (&draft.to, MessageBuilder::to as Add),
+        (&draft.cc, MessageBuilder::cc),
+        (&draft.bcc, MessageBuilder::bcc),
+    ];
+    for (addresses, add) in fields {
+        for address in addresses.iter().filter(|a| !a.trim().is_empty()) {
+            match mailbox(address) {
+                Ok(mailbox) => builder = add(builder, mailbox),
+                Err(_) if skip_invalid => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(builder)
+}
+
+fn headers(account: &Account, draft: &Draft) -> Result<MessageBuilder> {
     let from_addr = account
         .email
         .parse()
@@ -103,20 +187,11 @@ pub fn build(account: &Account, draft: &Draft) -> Result<Message> {
     let mut builder = Message::builder()
         .from(Mailbox::new(name, from_addr))
         .subject(draft.subject.trim())
-        // A random id on the account's domain; the default would leak the machine's hostname.
+        // The default would leak the hostname.
         .message_id(Some(format!(
             "<{}@{domain}>",
             key::to_hex(&key::random_bytes::<16>())
         )));
-    for to in draft.to.iter().filter(|a| !a.trim().is_empty()) {
-        builder = builder.to(mailbox(to)?);
-    }
-    for cc in draft.cc.iter().filter(|a| !a.trim().is_empty()) {
-        builder = builder.cc(mailbox(cc)?);
-    }
-    for bcc in draft.bcc.iter().filter(|a| !a.trim().is_empty()) {
-        builder = builder.bcc(mailbox(bcc)?);
-    }
     if let Some(id) = draft
         .in_reply_to
         .as_deref()
@@ -130,18 +205,31 @@ pub fn build(account: &Account, draft: &Draft) -> Result<Message> {
         };
         builder = builder.in_reply_to(id).references(references);
     }
+    Ok(builder)
+}
 
-    let text = if draft.markdown {
+// Other encodings let servers rewrap lines or trim spaces, which breaks signatures.
+fn text_part(kind: ContentType, text: String) -> SinglePart {
+    SinglePart::builder()
+        .header(kind)
+        .header(ContentTransferEncoding::QuotedPrintable)
+        .body(text)
+}
+
+fn content(draft: &Draft, markdown: bool) -> Result<MultiPart> {
+    let text = if markdown {
         let html = ammonia::clean(&render::markdown_to_html(&draft.body));
         let page = format!(
             "<!doctype html><html><body style=\"font-family:sans-serif\">{html}</body></html>"
         );
-        MultiPart::alternative_plain_html(draft.body.clone(), page)
+        MultiPart::alternative()
+            .singlepart(text_part(ContentType::TEXT_PLAIN, draft.body.clone()))
+            .singlepart(text_part(ContentType::TEXT_HTML, page))
     } else {
-        MultiPart::mixed().singlepart(SinglePart::plain(draft.body.clone()))
+        MultiPart::mixed().singlepart(text_part(ContentType::TEXT_PLAIN, draft.body.clone()))
     };
     if draft.attachments.is_empty() {
-        return Ok(builder.multipart(text)?);
+        return Ok(text);
     }
     let mut mixed = MultiPart::mixed().multipart(text);
     for path in &draft.attachments {
@@ -155,7 +243,7 @@ pub fn build(account: &Account, draft: &Draft) -> Result<Message> {
         let content_type = ContentType::parse(mime_for(path)).map_err(|e| anyhow!("{e}"))?;
         mixed = mixed.singlepart(Attachment::new(name).body(data, content_type));
     }
-    Ok(builder.multipart(mixed)?)
+    Ok(mixed)
 }
 
 pub async fn send(account: &Account, login: &Login, message: Message) -> Result<()> {
@@ -187,22 +275,6 @@ mod tests {
     use super::*;
     use crate::mail::parse;
 
-    fn account() -> Account {
-        Account {
-            id: 1,
-            email: "me@example.org".into(),
-            display_name: "Marcos".into(),
-            imap_host: "imap.example.org".into(),
-            imap_port: 993,
-            smtp_host: "smtp.example.org".into(),
-            smtp_port: 465,
-            smtp_starttls: false,
-            username: "me@example.org".into(),
-            auth_kind: "password".into(),
-            oauth_provider: None,
-        }
-    }
-
     #[test]
     fn builds_a_threaded_markdown_reply() {
         let draft = Draft {
@@ -216,7 +288,9 @@ mod tests {
             references: Some("<root@example.com>".into()),
             ..Default::default()
         };
-        let raw = build(&account(), &draft).unwrap().formatted();
+        let raw = build(&Account::sample("me@example.org"), &draft)
+            .unwrap()
+            .formatted();
         let msg = parse::parse(&raw).unwrap();
         let env = parse::envelope(&msg);
         assert_eq!(env.from.addr, "me@example.org");
@@ -247,7 +321,9 @@ mod tests {
             attachments: vec![path.to_string_lossy().into_owned()],
             ..Default::default()
         };
-        let raw = build(&account(), &draft).unwrap().formatted();
+        let raw = build(&Account::sample("me@example.org"), &draft)
+            .unwrap()
+            .formatted();
         let msg = parse::parse(&raw).unwrap();
         let atts = parse::attachments(&msg);
         assert_eq!(atts.len(), 1);
@@ -255,7 +331,7 @@ mod tests {
         std::fs::remove_file(path).ok();
 
         assert!(build(
-            &account(),
+            &Account::sample("me@example.org"),
             &Draft {
                 subject: "x".into(),
                 ..Default::default()
@@ -263,7 +339,7 @@ mod tests {
         )
         .is_err());
         assert!(build(
-            &account(),
+            &Account::sample("me@example.org"),
             &Draft {
                 to: vec!["not an address".into()],
                 ..Default::default()

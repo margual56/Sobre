@@ -1,11 +1,9 @@
-/// Normalise what the user typed or clicked into a stored pattern.
 pub fn normalize(pattern: &str) -> Option<String> {
     let p = pattern.trim().trim_start_matches('@').to_ascii_lowercase();
     let domain = p.rsplit_once('@').map(|(_, d)| d).unwrap_or(&p);
     (!p.is_empty() && domain.contains('.') && !p.contains(char::is_whitespace)).then_some(p)
 }
 
-/// `patterns` hold full addresses or bare domains; a domain also covers its subdomains.
 pub fn is_blocked<S: AsRef<str>>(patterns: &[S], addr: &str) -> bool {
     let addr = addr.trim().to_ascii_lowercase();
     let Some((_, domain)) = addr.rsplit_once('@') else {

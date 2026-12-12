@@ -31,7 +31,6 @@ fn config(
     }
 }
 
-/// Providers keyed by mailbox domain.
 pub fn builtin(domain: &str) -> Option<ServerConfig> {
     let c = |imap, smtp, port, oauth| Some(config(imap, smtp, port, oauth, "builtin"));
     match domain {
@@ -61,7 +60,6 @@ pub fn builtin(domain: &str) -> Option<ServerConfig> {
     }
 }
 
-/// Hosted domains reveal their provider through MX records.
 pub fn from_mx(mx_host: &str) -> Option<ServerConfig> {
     let c = |imap, smtp, port, oauth| Some(config(imap, smtp, port, oauth, "mx"));
     match host_tail(mx_host).as_str() {
@@ -94,7 +92,6 @@ fn element<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
     Some(xml[start..start + xml[start..].find(&format!("</{name}>"))?].trim())
 }
 
-/// Parse a Thunderbird autoconfig document.
 pub fn parse_autoconfig(xml: &str) -> Option<ServerConfig> {
     let mut imap = None;
     let mut rest = xml;
@@ -172,7 +169,6 @@ pub async fn discover(email: &str) -> ServerConfig {
     if let Some(found) = builtin(&domain) {
         return found;
     }
-    // Only the domain is sent to the autoconfig database, never the address.
     let url = format!("https://autoconfig.thunderbird.net/v1.1/{domain}");
     if let Ok(reply) = crate::net::fetch_public(&url, 256 * 1024).await {
         if let Some(found) = parse_autoconfig(&String::from_utf8_lossy(&reply.data)) {

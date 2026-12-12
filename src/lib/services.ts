@@ -1,4 +1,3 @@
-// Well-known senders and their brand marks, keyed by the registrable domain.
 import {
   siAirbnb, siAliexpress, siAnthropic, siApple, siAtlassian, siBitbucket, siBitwarden, siBluesky,
   siBookingdotcom, siCloudflare, siCodeberg, siCoursera, siDhl, siDigitalocean, siDiscord, siDocker,
@@ -45,7 +44,6 @@ const byDomain: Record<string, SimpleIcon> = {
 
 const twoPartSuffix = new Set(["co", "com", "org", "net", "ac", "gov", "edu"]);
 
-/** Last two labels of a host, or three for suffixes such as co.uk. */
 export function registrable(host: string): string {
   const labels = host.toLowerCase().replace(/\.$/, "").split(".");
   const n = labels.length;
