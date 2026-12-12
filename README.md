@@ -12,8 +12,10 @@ really comes from who it claims.
 > suits you too. Expect bugs, keep another way to reach your mail, and do not
 > use it for a business: there is no support and no guarantee that it works.
 >
-> For something further along, try [Aerion](https://github.com/hkdb/aerion), a
-> good open source client that is also light and simple.
+> For something with more users and more features, try
+> [Flectar Mail](https://github.com/flectar/mail), a very light native client,
+> or [Aerion](https://github.com/hkdb/aerion), which is close to Sobre in
+> spirit. Both are open source. See [how they compare](#how-it-compares).
 
 <img width="1310" height="918" alt="final_demo" src="https://github.com/user-attachments/assets/4fadc512-54a5-43b7-a3f1-8d7c99775334" />
 
@@ -67,6 +69,42 @@ crowded, or did not stay in the tray. Sobre differs in what it chooses:
 
 If you need a calendar, shared address books, or Windows or macOS, Sobre is the
 wrong choice.
+
+## How it compares
+
+As of December 2026, from each project's documentation and source:
+
+| | Sobre | [Flectar Mail](https://github.com/flectar/mail) | [Aerion](https://github.com/hkdb/aerion) |
+|---|---|---|---|
+| Interface | Rust with a web interface | Native Rust | Go with a web interface |
+| Shows HTML mail with | WebKitGTK, sandboxed | Blitz, a Rust renderer without a browser engine (experimental) | The system's web view |
+| Runs on | Linux x86-64 | Linux, Windows, macOS, Android, iOS | Linux, Windows, macOS |
+| Accounts | IMAP | IMAP, POP3, JMAP | IMAP |
+| Calendar and contacts | No, on purpose | Yes | Alpha, off by default |
+| Encrypted mail | PGP | PGP | PGP and S/MIME |
+| Is the sender genuine? | Checks the signature itself and gives reasons | Verified badge, based on your provider's checks | No |
+| Mail store encrypted on disk | Yes | [Not yet](https://github.com/flectar/mail/issues/265) | No |
+
+### Memory
+
+| Window open, showing a newsletter | Private | With code and libraries (PSS) |
+|---|---:|---:|
+| Flectar Mail | 18 MiB | 103 MiB |
+| **Sobre** | **111 MiB** | **237 MiB** |
+| Geary 46 | 126 MiB | 310 MiB |
+| Evolution 3.56 | 192 MiB | 395 MiB |
+| Thunderbird 159 | 246 MiB | 426 MiB |
+| Mailspring 1.26 | 313 MiB | 551 MiB |
+| Aerion 0.3.6 | 430 MiB | 669 MiB |
+
+With its window closed, Sobre drops to 39 MiB private and 99 MiB PSS.
+
+Only the Sobre figures are mine. The rest are
+[Flectar's own measurements](https://github.com/flectar/mail/blob/main/docs/performance.md),
+rounded, on a different computer and a mailbox of 860 messages; Sobre was
+showing its much smaller demo mailbox. Both were taken about a minute after
+opening the message or the app, and count every process the app starts. Read
+them as a rough guide, not a ranking.
 
 ## What it does
 
