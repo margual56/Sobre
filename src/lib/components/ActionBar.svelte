@@ -4,15 +4,19 @@
     ShieldAlert, Star, Trash2,
   } from "@lucide/svelte";
   import { api } from "$lib/api";
-  import { actions, app, applyFilter, attempt, isUnread, selectedRow, startCompose } from "$lib/app.svelte";
+  import { actions, app, applyFilter, attempt, chosenRows, isUnread, startCompose } from "$lib/app.svelte";
   import { domainOf } from "$lib/services";
 
   const roles = [
     ["inbox", "Inbox"], ["sent", "Sent"], ["drafts", "Drafts"], ["archive", "Archive"], ["junk", "Spam"], ["trash", "Trash"],
   ] as const;
 
-  const row = $derived(selectedRow());
-  const sender = $derived((app.detail?.row ?? row)?.from_addr ?? "");
+  const rows = $derived(chosenRows());
+  const row = $derived(rows[0]);
+  const many = $derived(rows.length > 1);
+  const unread = $derived(rows.some(isUnread));
+  const detail = $derived(many ? null : app.detail);
+  const sender = $derived((detail?.row ?? row)?.from_addr ?? "");
   const inJunk = $derived(row?.folder_role === "junk");
   const busy = $derived(Object.values(app.sync).some((s) => s === "syncing" || s === "connecting"));
   const problem = $derived(Object.entries(app.troubles)[0]);
@@ -65,14 +69,14 @@
   <div class="group tools">
     <button class="tool accent" title="New message (c)" onclick={() => startCompose("new")}><PenLine size={17} /></button>
     <span class="sep"></span>
-    <button class="tool" title="Reply (r)" disabled={!app.detail} onclick={() => startCompose("reply")}><Reply size={17} /></button>
-    <button class="tool" title="Reply all (a)" disabled={!app.detail} onclick={() => startCompose("replyAll")}><ReplyAll size={17} /></button>
-    <button class="tool" title="Forward (f)" disabled={!app.detail} onclick={() => startCompose("forward")}><Forward size={17} /></button>
+    <button class="tool" title="Reply (r)" disabled={!detail} onclick={() => startCompose("reply")}><Reply size={17} /></button>
+    <button class="tool" title="Reply all (a)" disabled={!detail} onclick={() => startCompose("replyAll")}><ReplyAll size={17} /></button>
+    <button class="tool" title="Forward (f)" disabled={!detail} onclick={() => startCompose("forward")}><Forward size={17} /></button>
     <span class="sep"></span>
-    <button class="tool" title={row && !isUnread(row) ? "Mark as unread (u)" : "Mark as read (u)"} disabled={!row} onclick={actions.toggleRead}>
-      {#if row && !isUnread(row)}<Mail size={17} />{:else}<MailOpen size={17} />{/if}
+    <button class="tool" title={row && !unread ? "Mark as unread (u)" : "Mark as read (u)"} disabled={!row} onclick={actions.toggleRead}>
+      {#if row && !unread}<Mail size={17} />{:else}<MailOpen size={17} />{/if}
     </button>
-    <button class="tool" class:on={row?.flagged} title="Star (s)" disabled={!row} onclick={actions.toggleStar}><Star size={17} /></button>
+    <button class="tool" class:on={row && rows.every((r) => r.flagged)} title="Star (s)" disabled={!row} onclick={actions.toggleStar}><Star size={17} /></button>
     <button class="tool" title="Archive (e)" disabled={!row || row.folder_role === "archive"} onclick={actions.archive}><Archive size={17} /></button>
     <button class="tool" title={row?.folder_role === "trash" ? "Delete forever (Del)" : "Delete (Del)"} disabled={!row} onclick={actions.remove}><Trash2 size={17} /></button>
     <span class="sep"></span>
@@ -82,7 +86,7 @@
       <button class="tool" title="Report as spam (!)" disabled={!row} onclick={actions.spam}><ShieldAlert size={17} /></button>
     {/if}
     <span class="menu-anchor">
-      <button class="tool" title="Block sender" disabled={!row} onclick={() => (blockMenu = !blockMenu)}><Ban size={17} /></button>
+      <button class="tool" title="Block sender" disabled={!row || many} onclick={() => (blockMenu = !blockMenu)}><Ban size={17} /></button>
       {#if blockMenu && row}
         <button class="backdrop" aria-label="Close menu" onclick={() => (blockMenu = false)}></button>
         <div class="menu">

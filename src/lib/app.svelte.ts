@@ -35,6 +35,7 @@ export const app = $state({
   folders: [] as Folder[],
   messages: [] as MessageRow[],
   selectedId: null as number | null,
+  picked: [] as number[],
   detail: null as MessageDetail | null,
   conversation: [] as MessageRow[],
   grouped: true,
@@ -166,6 +167,7 @@ export async function loadMessages() {
   const rows = await api.messages(listQuery(0, app.listLimit));
   if (token !== listToken) return;
   app.messages = rows;
+  app.picked = app.picked.filter((id) => rows.some((r) => r.id === id));
   if (app.selectedId !== null && !rows.some((r) => r.id === app.selectedId)) {
     const thread = app.detail?.row.thread;
     const row = app.grouped ? rows.find((r) => r.thread === thread) : undefined;
@@ -261,6 +263,7 @@ export async function open(id: number) {
 }
 
 export async function select(id: number | null) {
+  app.picked = [];
   app.selectedId = id;
   if (id !== null) return open(id);
   openToken++;
@@ -274,12 +277,42 @@ export const isUnread = (row: MessageRow) => !row.seen || (showsConversations() 
 
 export const showsConversations = () => app.grouped && !app.filter.search.trim();
 
-async function targets(row: MessageRow): Promise<number[]> {
-  return showsConversations() ? api.conversationIds(row.id) : [row.id];
+async function targets(rows: MessageRow[]): Promise<number[]> {
+  if (!showsConversations()) return rows.map((r) => r.id);
+  return (await Promise.all(rows.map((r) => api.conversationIds(r.id)))).flat();
 }
 
 export function selectedRow(): MessageRow | null {
   return app.messages.find((m) => m.id === app.selectedId) ?? null;
+}
+
+/** The picked messages, or the open one when none are picked. */
+export function chosenRows(): MessageRow[] {
+  const ids = app.picked.length ? app.picked : [app.selectedId];
+  return app.messages.filter((m) => ids.includes(m.id));
+}
+
+export function pick(id: number) {
+  const picked = app.picked.length || app.selectedId === null || app.selectedId === id ? app.picked : [app.selectedId];
+  app.picked = picked.includes(id) ? picked.filter((p) => p !== id) : [...picked, id];
+}
+
+export function pickThrough(id: number) {
+  const ids = app.messages.map((m) => m.id);
+  const from = Math.max(0, ids.indexOf(app.picked.at(-1) ?? app.selectedId ?? id));
+  const to = ids.indexOf(id);
+  const range = ids.slice(Math.min(from, to), Math.max(from, to) + 1);
+  app.picked = [...app.picked.filter((p) => !range.includes(p)), ...(from <= to ? range : range.reverse())];
+}
+
+export function extendPick(delta: number) {
+  const last = app.picked.at(-1) ?? app.selectedId;
+  const next = app.messages[app.messages.findIndex((m) => m.id === last) + delta];
+  if (next) pickThrough(next.id);
+}
+
+export function pickAll() {
+  app.picked = app.messages.map((m) => m.id);
 }
 
 export function step(delta: number) {
@@ -288,45 +321,48 @@ export function step(delta: number) {
   if (next) void select(next.id);
 }
 
-const MOVED = { trash: "Moved to Trash.", archive: "Archived.", junk: "Moved to Spam.", inbox: "Moved to Inbox." };
+const MOVED = { trash: "Moved to Trash", archive: "Archived", junk: "Moved to Spam", inbox: "Moved to Inbox" };
 
 async function moveSelected(role: keyof typeof MOVED) {
-  const row = selectedRow();
-  if (!row) return;
-  const forever = role === "trash" && row.folder_role === "trash";
-  if (forever && !(await ask("Delete this forever?", "Delete"))) return;
-  const i = app.messages.indexOf(row);
-  const neighbour = app.messages[i + 1] ?? app.messages[i - 1] ?? null;
-  const changes = await attempt(async () => api.move(await targets(row), role));
+  const rows = chosenRows();
+  if (!rows.length) return;
+  const many = rows.length > 1;
+  const forever = role === "trash" && rows[0].folder_role === "trash";
+  if (forever && !(await ask(many ? `Delete these ${rows.length} forever?` : "Delete this forever?", "Delete"))) return;
+  const ids = rows.map((r) => r.id);
+  const rest = app.messages.slice(app.messages.indexOf(rows[0])).find((m) => !ids.includes(m.id));
+  const changes = await attempt(async () => api.move(await targets(rows), role));
   if (!changes) return;
-  app.messages = app.messages.filter((m) => m.id !== row.id);
-  await select(neighbour?.id ?? null);
+  app.messages = app.messages.filter((m) => !ids.includes(m.id));
+  const next = many ? null : (rest ?? app.messages.at(-1));
+  await select(next?.id ?? null);
   // A draft that was never uploaded is deleted at once.
   if (!changes.length) return;
-  toast(forever ? "Deleted." : MOVED[role], async () => {
+  toast(`${forever ? "Deleted" : MOVED[role]}${many ? ` (${rows.length})` : ""}.`, async () => {
     await api.undoMove(changes);
     await loadMessages();
-    if (app.messages.some((m) => m.id === row.id)) await select(row.id);
+    if (!many && app.messages.some((m) => m.id === ids[0])) await select(ids[0]);
   });
 }
 
 export const actions = {
   toggleRead: () =>
     attempt(async () => {
-      const row = selectedRow();
-      if (!row) return;
-      const seen = isUnread(row);
-      const ids = seen ? await targets(row) : [row.id];
-      row.seen = seen;
-      row.thread_unread = seen ? 0 : 1;
+      const rows = chosenRows();
+      const seen = rows.some(isUnread);
+      const ids = seen ? await targets(rows) : rows.map((r) => r.id);
+      for (const row of rows) {
+        row.seen = seen;
+        row.thread_unread = seen ? 0 : 1;
+      }
       await api.setFlag(ids, "seen", seen);
     }),
   toggleStar: () =>
     attempt(async () => {
-      const row = selectedRow();
-      if (!row) return;
-      row.flagged = !row.flagged;
-      await api.setFlag([row.id], "flagged", row.flagged);
+      const rows = chosenRows();
+      const flagged = rows.some((r) => !r.flagged);
+      for (const row of rows) row.flagged = flagged;
+      await api.setFlag(rows.map((r) => r.id), "flagged", flagged);
     }),
   remove: () => moveSelected("trash"),
   archive: () => moveSelected("archive"),

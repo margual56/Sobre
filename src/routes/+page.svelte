@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { actions, app, refreshStatus, startCompose, startListening, step, toast, undoLast } from "$lib/app.svelte";
+  import { actions, app, extendPick, pickAll, refreshStatus, startCompose, startListening, step, toast, undoLast } from "$lib/app.svelte";
   import { api } from "$lib/api";
   import { errorText } from "$lib/format";
   import UpdatePopup from "$lib/components/UpdatePopup.svelte";
@@ -43,7 +43,15 @@
       return;
     }
     if (e.ctrlKey && e.key === "z") return undoLast();
+    if (e.ctrlKey && e.key === "a") {
+      e.preventDefault();
+      return pickAll();
+    }
     if (e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.shiftKey && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+      e.preventDefault();
+      return extendPick(e.key === "ArrowDown" ? 1 : -1);
+    }
     const handlers: Record<string, () => unknown> = {
       j: () => step(1),
       ArrowDown: () => step(1),
@@ -60,7 +68,10 @@
       "!": actions.spam,
       z: undoLast,
       "/": () => document.getElementById("search")?.focus(),
-      Escape: () => (app.link = null),
+      Escape: () => {
+        app.link = null;
+        app.picked = [];
+      },
     };
     const handler = handlers[e.key];
     if (handler) {

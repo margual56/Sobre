@@ -95,7 +95,9 @@
 </script>
 
 <section class="reader">
-  {#if !detail}
+  {#if app.picked.length > 1}
+    <div class="blank"><p>{app.picked.length} selected. Press Esc to clear.</p></div>
+  {:else if !detail}
     <div class="blank">
       {#if app.detailError}<p class="error selectable">{app.detailError}</p>
       {:else if app.loadingDetail}<p>Loading…</p>
