@@ -14,7 +14,19 @@ really comes from who it claims.
 
 ## Install
 
-Download the latest version from the
+```sh
+curl -fsSL https://raw.githubusercontent.com/margual56/Sobre/main/install.sh | sh
+```
+
+This needs no root. [The script](install.sh) downloads the latest AppImage,
+checks it against the SHA-256 GitHub publishes for it, and adds Sobre to your
+application menu.
+
+To update, accept the new version when Sobre offers it at start, or run the same
+command again. To remove it, run the same command with `sh -s -- --uninstall`
+in place of `sh`; your mail and settings are kept.
+
+Or download a package yourself from the
 [releases page](https://github.com/margual56/Sobre/releases/latest).
 
 | File | For |

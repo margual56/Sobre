@@ -9,6 +9,7 @@ use serde::Serialize;
 const ICON: &[u8] = include_bytes!("../icons/128x128@2x.png");
 
 /// Where an installed copy lives, following the XDG conventions.
+/// `install.sh` writes the same files, so change both together.
 pub struct Places {
     pub program: PathBuf,
     pub desktop_entry: PathBuf,
