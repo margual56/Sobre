@@ -3,7 +3,6 @@
 
 use std::{
     io::Write,
-    os::unix::fs::OpenOptionsExt,
     path::PathBuf,
     process::{Command, Stdio},
     sync::Arc,
@@ -13,10 +12,15 @@ use anyhow::{anyhow, bail, Context, Result};
 use lettre::message::{header::ContentType, MultiPart, SinglePart};
 use mail_parser::{Message, MimeHeaders};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 use crate::{
     db::key as random,
-    mail::parse::{self, mime_of},
+    mail::{
+        parse::{self, mime_of},
+        smtp::Draft,
+    },
+    private_file,
     state::AppState,
 };
 
@@ -115,6 +119,15 @@ pub struct Signature {
     pub signer: String,
     pub fingerprint: String,
     pub verified: bool,
+}
+
+/// Whether mail to some recipients can be signed and encrypted.
+#[derive(Debug, Default, Serialize)]
+pub struct Status {
+    pub available: bool,
+    pub own_key: Option<Key>,
+    pub missing: Vec<String>,
+    pub unverified: Vec<String>,
 }
 
 /// What the reader is told about a PGP message.
@@ -277,46 +290,102 @@ impl Gpg {
         })
     }
 
-    pub fn available(&self) -> bool {
-        self.run(&["--version"], b"").is_ok_and(|o| o.ok)
+    fn run_ok(&self, args: &[&str], input: &[u8], failure: &str) -> Result<Output> {
+        let out = self.run(args, input)?;
+        if !out.ok {
+            return Err(out.error(failure));
+        }
+        Ok(out)
     }
 
-    fn keys(&self, secret: bool) -> Result<Vec<Key>> {
-        let list = if secret {
-            "--list-secret-keys"
-        } else {
-            "--list-keys"
-        };
-        let out = self.run(&["--with-colons", "--fixed-list-mode", list], b"")?;
+    /// Lists the whole keyring unless fingerprints are given.
+    fn keys(&self, list: &str, fingerprints: &[&str]) -> Result<Vec<Key>> {
+        let mut args = vec!["--with-colons", "--fixed-list-mode", list];
+        args.extend(fingerprints);
+        let out = self.run(&args, b"")?;
         Ok(parse_keys(&String::from_utf8_lossy(&out.data)))
     }
 
-    /// The user's own key for an address.
     pub fn own_key(&self, email: &str) -> Result<Option<Key>> {
-        Ok(pick(&self.keys(true)?, email, |k| {
-            k.can_sign && k.can_encrypt
-        }))
+        let keys = self.keys("--list-secret-keys", &[])?;
+        Ok(pick(&keys, email, |k| k.can_sign && k.can_encrypt))
     }
 
-    /// Keys to encrypt to, one per address.
-    pub fn keys_for(&self, emails: &[String]) -> Result<Vec<Option<Key>>> {
-        let keys = self.keys(false)?;
-        Ok(emails
+    pub fn require_own_key(&self, email: &str) -> Result<Key> {
+        self.own_key(email)?.ok_or_else(|| {
+            anyhow!("there is no PGP key for {email}; create or import one in Settings")
+        })
+    }
+
+    fn recipient_keys(&self, recipients: &[String]) -> Result<Vec<(String, Option<Key>)>> {
+        let emails: Vec<String> = recipients
             .iter()
-            .map(|e| pick(&keys, e, |k| k.can_encrypt))
+            .map(|r| email_in(r))
+            .filter(|e| !e.is_empty())
+            .collect();
+        if emails.is_empty() {
+            return Ok(Vec::new());
+        }
+        let keys = self.keys("--list-keys", &[])?;
+        Ok(emails
+            .into_iter()
+            .map(|e| {
+                let key = pick(&keys, &e, |k| k.can_encrypt);
+                (e, key)
+            })
             .collect())
+    }
+
+    pub fn status(&self, email: &str, recipients: &[String]) -> Result<Status> {
+        let Ok(own_key) = self.own_key(email) else {
+            return Ok(Status::default());
+        };
+        let mut status = Status {
+            available: true,
+            own_key,
+            ..Default::default()
+        };
+        for (email, key) in self.recipient_keys(recipients)? {
+            match key {
+                None => status.missing.push(email),
+                Some(key) if !key.verified => status.unverified.push(email),
+                Some(_) => {}
+            }
+        }
+        Ok(status)
+    }
+
+    pub fn protection(&self, email: &str, draft: &Draft) -> Result<Protection> {
+        if !draft.sign && !draft.encrypt {
+            return Ok(Protection::default());
+        }
+        let own = self.require_own_key(email)?.fingerprint;
+        let mut encrypt_to = Vec::new();
+        if draft.encrypt {
+            let visible = [draft.to.as_slice(), &draft.cc].concat();
+            // The list of keys must not give away blind copies.
+            for (recipients, hidden) in [(&visible, false), (&draft.bcc, true)] {
+                for (email, key) in self.recipient_keys(recipients)? {
+                    let key = key.ok_or_else(|| anyhow!("there is no PGP key for {email}"))?;
+                    encrypt_to.push((key.fingerprint, hidden));
+                }
+            }
+            encrypt_to.push((own.clone(), false));
+        }
+        Ok(Protection {
+            sign_with: draft.sign.then_some(own),
+            encrypt_to,
+        })
     }
 
     /// Returns the armored signature and the name of its hash for `micalg`.
     fn sign(&self, data: &[u8], fingerprint: &str) -> Result<(String, &'static str)> {
         check_fingerprint(fingerprint)?;
-        let out = self.run(
+        let out = self.run_ok(
             &["--armor", "--local-user", fingerprint, "--detach-sign"],
             data,
+            "signing failed",
         )?;
-        if !out.ok {
-            return Err(out.error("signing failed"));
-        }
         let hash = match out
             .fields("SIG_CREATED")
             .and_then(|f| f.split(' ').nth(2))
@@ -347,10 +416,7 @@ impl Gpg {
             check_fingerprint(own)?;
             args.extend(["--sign", "--local-user", own]);
         }
-        let out = self.run(&args, data)?;
-        if !out.ok {
-            return Err(out.error("encryption failed"));
-        }
+        let out = self.run_ok(&args, data, "encryption failed")?;
         Ok(String::from_utf8(out.data)?)
     }
 
@@ -366,17 +432,9 @@ impl Gpg {
     }
 
     fn verify(&self, data: &[u8], signature: &[u8], from: &str) -> Result<Option<Signature>> {
-        let dir = std::env::var_os("XDG_RUNTIME_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
         let name = format!("sobre-{}.sig", random::to_hex(&random::random_bytes::<8>()));
-        let file = TempFile(dir.join(name));
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&file.0)?
-            .write_all(signature)?;
+        let file = TempFile(private_file::runtime_dir().join(name));
+        private_file::create(&file.0, signature)?;
         let path = file.0.to_str().ok_or_else(|| anyhow!("odd folder name"))?;
         let out = self.run(&["--verify", path, "-"], data)?;
         self.signature(&out, from)
@@ -419,11 +477,9 @@ impl Gpg {
             .to_string();
         let mut verified = false;
         if state == SignatureState::Good {
-            let key = self
-                .keys(false)?
-                .into_iter()
-                .find(|k| !fingerprint.is_empty() && k.fingerprint == fingerprint);
-            match key.and_then(|k| pick(&[k], from, |_| true)) {
+            check_fingerprint(&fingerprint)?;
+            let keys = self.keys("--list-keys", &[&fingerprint])?;
+            match pick(&keys, from, |k| k.fingerprint == fingerprint) {
                 Some(key) => verified = key.verified,
                 None => state = SignatureState::OtherSender,
             }
@@ -450,9 +506,8 @@ impl Gpg {
             bail!("there is no PGP key in this file");
         }
         Ok(self
-            .keys(false)?
+            .keys("--list-keys", &fingerprints)?
             .into_iter()
-            .filter(|k| fingerprints.contains(&k.fingerprint.as_str()))
             .map(|k| k.name)
             .collect())
     }
@@ -460,9 +515,10 @@ impl Gpg {
     /// The public key in its text form.
     pub fn export(&self, fingerprint: &str) -> Result<Vec<u8>> {
         check_fingerprint(fingerprint)?;
-        let out = self.run(&["--armor", "--export", fingerprint], b"")?;
-        if !out.ok || out.data.is_empty() {
-            return Err(out.error("the key could not be exported"));
+        let failure = "the key could not be exported";
+        let out = self.run_ok(&["--armor", "--export", fingerprint], b"", failure)?;
+        if out.data.is_empty() {
+            return Err(out.error(failure));
         }
         Ok(out.data)
     }
@@ -485,20 +541,18 @@ impl Gpg {
         if self.home.is_some() {
             args.splice(0..0, ["--pinentry-mode", "loopback", "--passphrase", ""]);
         }
-        let out = self.run(&args, b"")?;
-        if !out.ok {
-            return Err(out.error("the key could not be created"));
-        }
+        self.run_ok(&args, b"", "the key could not be created")?;
         Ok(())
     }
 
     /// Record, for this user only, that a key belongs to the person it names.
     pub fn mark_verified(&self, fingerprint: &str) -> Result<()> {
         check_fingerprint(fingerprint)?;
-        let out = self.run(&["--yes", "--quick-lsign-key", fingerprint], b"")?;
-        if !out.ok {
-            return Err(out.error("the key could not be marked as verified"));
-        }
+        self.run_ok(
+            &["--yes", "--quick-lsign-key", fingerprint],
+            b"",
+            "the key could not be marked as verified",
+        )?;
         Ok(())
     }
 
@@ -667,29 +721,23 @@ fn replace_content(raw: &[u8], content: &[u8]) -> Vec<u8> {
 }
 
 /// The readable form of a stored message. Decrypted text is kept in memory only.
-pub async fn readable(state: &Arc<AppState>, id: i64, raw: &[u8]) -> Result<Arc<Opened>> {
-    let wanted = parse::parse(raw).is_some_and(|m| {
-        is_encrypted(&m)
+pub async fn readable(state: &Arc<AppState>, raw: Vec<u8>) -> Result<Arc<Opened>> {
+    let from = parse::parse(&raw).and_then(|m| {
+        let protected = is_encrypted(&m)
             || m.parts
                 .first()
-                .is_some_and(|p| mime_of(p) == "multipart/signed")
+                .is_some_and(|p| mime_of(p) == "multipart/signed");
+        protected.then(|| parse::envelope(&m).from.addr)
     });
-    if !wanted {
-        return Ok(Arc::new(Opened {
-            raw: raw.to_vec(),
-            info: None,
-        }));
-    }
+    let Some(from) = from else {
+        return Ok(Arc::new(Opened { raw, info: None }));
+    };
+    let digest: [u8; 32] = Sha256::digest(&raw).into();
     // One at a time, so that gpg asks for a passphrase only once.
     let _turn = state.pgp_turn.lock().await;
-    if let Some(opened) = state.opened_pgp.lock().unwrap().get(&id) {
+    if let Some(opened) = state.opened_pgp.lock().unwrap().get(&digest) {
         return Ok(opened.clone());
     }
-    let from = state
-        .with_db(|c| crate::db::store::message(c, id))?
-        .map(|m| m.from_addr)
-        .unwrap_or_default();
-    let raw = raw.to_vec();
     let opened =
         tokio::task::spawn_blocking(move || Arc::new(Gpg::default().open(&raw, &from))).await?;
     // The store may have been locked while gpg was waiting for an answer.
@@ -700,7 +748,7 @@ pub async fn readable(state: &Arc<AppState>, id: i64, raw: &[u8]) -> Result<Arc<
     if cache.len() >= MAX_CACHED {
         cache.clear();
     }
-    cache.insert(id, opened.clone());
+    cache.insert(digest, opened.clone());
     Ok(opened)
 }
 
@@ -774,7 +822,7 @@ mod tests {
     #[test]
     fn signs_encrypts_and_reads_back() {
         let (_guard, ana) = home();
-        if !ana.available() {
+        if ana.own_key("ana@example.com").is_err() {
             eprintln!("gpg is not installed; skipped");
             return;
         }
@@ -791,10 +839,11 @@ mod tests {
             .unwrap();
         assert_eq!(names, ["Bob <bob@example.com>"]);
         assert!(ana.import(b"nothing here").is_err());
-        let found = ana
-            .keys_for(&["bob@example.com".into(), "eve@example.com".into()])
-            .unwrap();
-        assert!(found[0].as_ref().is_some_and(|k| !k.verified) && found[1].is_none());
+        let recipients = ["Bob <bob@example.com>".into(), "eve@example.com".into()];
+        let status = ana.status("ana@example.com", &recipients).unwrap();
+        assert!(status.available && status.own_key.as_ref() == Some(&ana_key));
+        assert_eq!(status.unverified, ["bob@example.com"]);
+        assert_eq!(status.missing, ["eve@example.com"]);
 
         let sign = Protection {
             sign_with: Some(ana_key.fingerprint.clone()),
@@ -853,13 +902,23 @@ mod tests {
         let opened = bob.open(added.as_bytes(), "ana@example.com");
         assert!(!String::from_utf8_lossy(&opened.raw).contains("injected"));
 
-        let both = Protection {
-            sign_with: Some(ana_key.fingerprint.clone()),
-            encrypt_to: vec![
-                (bob_key.fingerprint.clone(), false),
-                (ana_key.fingerprint.clone(), true),
-            ],
+        let mut draft = smtp::Draft {
+            bcc: recipients[..1].to_vec(),
+            sign: true,
+            encrypt: true,
+            ..Default::default()
         };
+        let both = ana.protection("ana@example.com", &draft).unwrap();
+        assert_eq!(both.sign_with.as_ref(), Some(&ana_key.fingerprint));
+        assert_eq!(
+            both.encrypt_to,
+            [
+                (bob_key.fingerprint.clone(), true),
+                (ana_key.fingerprint.clone(), false)
+            ]
+        );
+        draft.cc = recipients.to_vec();
+        assert!(ana.protection("ana@example.com", &draft).is_err());
         let encrypted = message(&ana, &both);
         assert!(!String::from_utf8_lossy(&encrypted).contains("secret"));
         assert!(is_encrypted(&parse::parse(&encrypted).unwrap()));

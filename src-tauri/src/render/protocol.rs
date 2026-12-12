@@ -8,7 +8,7 @@ use super::{sanitize::SanitizeOptions, BodyParts, View, BODY_CSP};
 use crate::{
     db::store,
     mail::{parse, sync},
-    net, pgp,
+    net,
     state::AppState,
 };
 
@@ -98,7 +98,6 @@ async fn route(state: &Arc<AppState>, uri: &str) -> Result<Response<Vec<u8>>> {
 
     match what {
         Some("doc") => {
-            let raw = sync::fetch_body_now(state, id).await?;
             let images = param(&url, "images").as_deref() == Some("1");
             if images {
                 state.images_allowed.lock().unwrap().insert(id);
@@ -111,14 +110,13 @@ async fn route(state: &Arc<AppState>, uri: &str) -> Result<Response<Vec<u8>>> {
                 _ => View::Auto,
             };
             let dark = param(&url, "theme").as_deref() == Some("dark");
-            let opened = pgp::readable(state, id, &raw).await?;
-            // The source view shows the message as it arrived.
-            let shown = if view == View::Source {
-                &raw
+            let rendered = if view == View::Source {
+                let raw = sync::fetch_body_now(state, id).await?;
+                document(state, id, &raw, view, images, dark)
             } else {
-                &opened.raw
+                let opened = sync::read_message(state, id).await?;
+                document(state, id, &opened.raw, view, images, dark)
             };
-            let rendered = document(state, id, shown, view, images, dark);
             Ok(reply(
                 StatusCode::OK,
                 "text/html; charset=utf-8",
@@ -127,10 +125,7 @@ async fn route(state: &Arc<AppState>, uri: &str) -> Result<Response<Vec<u8>>> {
         }
         Some("cid") => {
             let cid = param(&url, "id").ok_or_else(|| anyhow!("missing id"))?;
-            let raw = state
-                .with_db(|c| store::body(c, id))?
-                .ok_or_else(|| anyhow!("no body"))?;
-            let opened = pgp::readable(state, id, &raw).await?;
+            let opened = sync::read_message(state, id).await?;
             let msg = parse::parse(&opened.raw).ok_or_else(|| anyhow!("unparseable"))?;
             let part = parse::part_by_cid(&msg, &cid).ok_or_else(|| anyhow!("no such part"))?;
             let data = part.contents().to_vec();

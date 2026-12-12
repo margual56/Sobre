@@ -15,6 +15,7 @@ use crate::{
         self,
         store::{self, Account, Folder, NewMessage},
     },
+    pgp,
     state::{AppState, Event, SyncCmd},
     trust::{self, blocklist},
 };
@@ -507,6 +508,11 @@ async fn backfill_bodies(
         account_id: account.id,
     });
     Ok(())
+}
+
+/// A message as the user reads it, downloaded if needed and without PGP layers.
+pub async fn read_message(state: &Arc<AppState>, message_id: i64) -> Result<Arc<pgp::Opened>> {
+    pgp::readable(state, fetch_body_now(state, message_id).await?).await
 }
 
 /// Fetch one body right now, on its own connection, because the user opened it.

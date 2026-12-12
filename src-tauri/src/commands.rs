@@ -1,4 +1,4 @@
-use std::{io::Write, os::unix::fs::OpenOptionsExt, sync::Arc};
+use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -17,7 +17,8 @@ use crate::{
     },
     icons,
     mail::{drafts, imap, ops, parse, smtp, sync},
-    pgp::{self, Gpg, Protection},
+    pgp::{self, Gpg},
+    private_file,
     render::{protocol, sanitize::ORIGIN, RenderKind, View},
     state::{AppState, SyncCmd},
     trust::auth::AuthReport,
@@ -65,7 +66,7 @@ pub fn app_status(state: Shared) -> Cmd<Status> {
 pub async fn create_store(state: Shared<'_>, passphrase: Option<String>) -> Cmd<()> {
     let state = state.inner().clone();
     fail(
-        tokio::task::spawn_blocking(move || {
+        blocking(move || {
             if KeyConfig::load(&state.data_dir)?.is_some() {
                 bail!("the mail store already exists");
             }
@@ -74,9 +75,7 @@ pub async fn create_store(state: Shared<'_>, passphrase: Option<String>) -> Cmd<
                 None => state.create_with_wallet(),
             }
         })
-        .await
-        .map_err(|e| anyhow!(e))
-        .and_then(|r| r),
+        .await,
     )
 }
 
@@ -88,12 +87,7 @@ pub async fn unlock(state: Shared<'_>, passphrase: Option<String>) -> Cmd<()> {
     let shared = state.inner().clone();
     let worker = shared.clone();
     // Argon2 is deliberately slow; keep it off the UI thread.
-    fail(
-        tokio::task::spawn_blocking(move || worker.unlock(passphrase.as_deref()))
-            .await
-            .map_err(|e| anyhow!(e))
-            .and_then(|r| r),
-    )?;
+    fail(blocking(move || worker.unlock(passphrase.as_deref())).await)?;
     sync::start_all(&shared);
     Ok(())
 }
@@ -118,12 +112,7 @@ pub async fn set_key_mode(state: Shared<'_>, mode: KeyMode, passphrase: Option<S
         return Err("Not available in the demo mailbox.".into());
     }
     let state = state.inner().clone();
-    fail(
-        tokio::task::spawn_blocking(move || state.change_key_mode(mode, passphrase.as_deref()))
-            .await
-            .map_err(|e| anyhow!(e))
-            .and_then(|r| r),
-    )
+    fail(blocking(move || state.change_key_mode(mode, passphrase.as_deref())).await)
 }
 
 #[tauri::command]
@@ -364,14 +353,13 @@ pub async fn get_message(state: Shared<'_>, id: i64) -> Cmd<MessageDetail> {
     fail(
         async {
             // Large messages are fetched on first open.
-            let raw = sync::fetch_body_now(&state, id).await?;
+            let opened = sync::read_message(&state, id).await?;
             let row = state
                 .with_db(|c| store::message(c, id))?
                 .ok_or_else(|| anyhow!("message not found"))?;
             let extra = state
                 .with_db(|c| store::message_extra(c, id))?
                 .ok_or_else(|| anyhow!("message not found"))?;
-            let opened = pgp::readable(&state, id, &raw).await?;
             let pgp = opened.info.clone();
             // An image address could carry decrypted text out, so always ask first.
             let images_trusted = !pgp.as_ref().is_some_and(|p| p.encrypted)
@@ -385,8 +373,10 @@ pub async fn get_message(state: Shared<'_>, id: i64) -> Cmd<MessageDetail> {
                 .clone()
                 .and_then(|d| serde_json::from_value(d).ok());
             if auth.is_none() {
-                if let Some(account) = state.with_db(|c| store::account(c, row.account_id))? {
-                    sync::spawn_verify(state.clone(), account, id, raw.clone());
+                let account = state.with_db(|c| store::account(c, row.account_id))?;
+                let raw = state.with_db(|c| store::body(c, id))?;
+                if let (Some(account), Some(raw)) = (account, raw) {
+                    sync::spawn_verify(state.clone(), account, id, raw);
                 }
             }
             // Forged mail is exactly where an "unsubscribe" link is bait.
@@ -488,14 +478,13 @@ pub async fn unsubscribe(state: Shared<'_>, id: i64) -> Cmd<Option<String>> {
     let state = state.inner().clone();
     fail(
         async {
-            let raw = state
-                .with_db(|c| store::body(c, id))?
-                .ok_or_else(|| anyhow!("message body is not downloaded"))?;
+            let opened = sync::read_message(&state, id).await?;
+            let raw = &opened.raw;
             let row = state
                 .with_db(|c| store::message(c, id))?
                 .ok_or_else(|| anyhow!("message not found"))?;
-            let document = protocol::document(&state, id, &raw, View::Auto, false, false).document;
-            match unsubscribe_plan(&raw, &document)
+            let document = protocol::document(&state, id, raw, View::Auto, false, false).document;
+            match unsubscribe_plan(raw, &document)
                 .ok_or_else(|| anyhow!("this message offers no way to unsubscribe"))?
             {
                 UnsubscribePlan::OneClick(url) => {
@@ -528,18 +517,10 @@ pub async fn unsubscribe(state: Shared<'_>, id: i64) -> Cmd<Option<String>> {
 /// Plain text of a message, for quoting in a reply.
 #[tauri::command]
 pub async fn quote_text(state: Shared<'_>, id: i64) -> Cmd<String> {
-    let opened = fail(readable_body(state.inner(), id).await)?;
+    let opened = fail(sync::read_message(state.inner(), id).await)?;
     Ok(parse::parse(&opened.raw)
         .map(|m| parse::any_text(&m))
         .unwrap_or_default())
-}
-
-/// A downloaded message, without its PGP layers.
-async fn readable_body(state: &Arc<AppState>, id: i64) -> Result<Arc<pgp::Opened>> {
-    let raw = state
-        .with_db(|c| store::body(c, id))?
-        .ok_or_else(|| anyhow!("message body is not downloaded"))?;
-    pgp::readable(state, id, &raw).await
 }
 
 #[tauri::command]
@@ -616,7 +597,7 @@ pub fn open_link(app: AppHandle, url: String) -> Cmd<()> {
 }
 
 async fn attachment_bytes(state: &Arc<AppState>, id: i64, index: u32) -> Result<(String, Vec<u8>)> {
-    let opened = readable_body(state, id).await?;
+    let opened = sync::read_message(state, id).await?;
     let msg = parse::parse(&opened.raw).ok_or_else(|| anyhow!("message cannot be parsed"))?;
     attachment(&msg, index)
 }
@@ -668,19 +649,12 @@ pub async fn save_attachment(
 /// Write decrypted data to a file only this user can read, in memory where the
 /// system allows it. It is removed when the app exits or locks.
 fn write_private(state: &AppState, name: &str, data: &[u8]) -> Result<std::path::PathBuf> {
-    let base = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    let dir = base.join(format!("sobre-{}", key::to_hex(&key::random_bytes::<8>())));
+    let dir = private_file::runtime_dir()
+        .join(format!("sobre-{}", key::to_hex(&key::random_bytes::<8>())));
     std::fs::DirBuilder::new().recursive(true).create(&dir)?;
     std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
     let path = dir.join(name);
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&path)?;
-    file.write_all(data)?;
+    private_file::create(&path, data)?;
     state.temp_files.lock().unwrap().push(path.clone());
     Ok(path)
 }
@@ -717,85 +691,10 @@ async fn blocking<T: Send + 'static>(
     tokio::task::spawn_blocking(work).await?
 }
 
-fn own_key(gpg: &Gpg, email: &str) -> Result<pgp::Key> {
-    gpg.own_key(email)?
-        .ok_or_else(|| anyhow!("there is no PGP key for {email}; create or import one in Settings"))
-}
-
-/// The address in "Name <address>".
-fn bare_address(recipient: &str) -> String {
-    match recipient.rsplit_once('<') {
-        Some((_, rest)) => rest.trim_end_matches('>').trim().to_string(),
-        None => recipient.trim().to_string(),
-    }
-}
-
-fn protection_for(gpg: &Gpg, account: &Account, draft: &smtp::Draft) -> Result<Protection> {
-    if !draft.sign && !draft.encrypt {
-        return Ok(Protection::default());
-    }
-    let own = own_key(gpg, &account.email)?.fingerprint;
-    let mut encrypt_to = Vec::new();
-    if draft.encrypt {
-        // Blind copies must not be given away by the list of keys.
-        let recipients: Vec<(String, bool)> =
-            [(&draft.to, false), (&draft.cc, false), (&draft.bcc, true)]
-                .into_iter()
-                .flat_map(|(list, hidden)| list.iter().map(move |r| (bare_address(r), hidden)))
-                .filter(|(addr, _)| !addr.is_empty())
-                .collect();
-        let addresses: Vec<String> = recipients.iter().map(|(a, _)| a.clone()).collect();
-        for (key, (addr, hidden)) in gpg.keys_for(&addresses)?.into_iter().zip(recipients) {
-            let key = key.ok_or_else(|| anyhow!("there is no PGP key for {addr}"))?;
-            encrypt_to.push((key.fingerprint, hidden));
-        }
-        // So that the copy in Sent can be read.
-        encrypt_to.push((own.clone(), false));
-    }
-    Ok(Protection {
-        sign_with: draft.sign.then_some(own),
-        encrypt_to,
-    })
-}
-
-#[derive(Serialize)]
-pub struct PgpStatus {
-    available: bool,
-    own_key: Option<pgp::Key>,
-    /// Addresses without a usable key.
-    missing: Vec<String>,
-    /// Addresses whose key nobody has confirmed.
-    unverified: Vec<String>,
-}
-
 /// Whether mail from `email` to these recipients can be signed and encrypted.
 #[tauri::command]
-pub async fn pgp_status(email: String, recipients: Vec<String>) -> Cmd<PgpStatus> {
-    fail(
-        blocking(move || {
-            let gpg = Gpg::default();
-            let mut status = PgpStatus {
-                available: gpg.available(),
-                own_key: None,
-                missing: Vec::new(),
-                unverified: Vec::new(),
-            };
-            if !status.available {
-                return Ok(status);
-            }
-            status.own_key = gpg.own_key(&email)?;
-            let addresses: Vec<String> = recipients.iter().map(|r| bare_address(r)).collect();
-            for (key, addr) in gpg.keys_for(&addresses)?.into_iter().zip(addresses) {
-                match key {
-                    None => status.missing.push(addr),
-                    Some(key) if !key.verified => status.unverified.push(addr),
-                    Some(_) => {}
-                }
-            }
-            Ok(status)
-        })
-        .await,
-    )
+pub async fn pgp_status(email: String, recipients: Vec<String>) -> Cmd<pgp::Status> {
+    fail(blocking(move || Gpg::default().status(&email, &recipients)).await)
 }
 
 #[tauri::command]
@@ -805,35 +704,38 @@ pub async fn pgp_create_key(state: Shared<'_>, account_id: i64) -> Cmd<()> {
     fail(blocking(move || Gpg::default().create_key(&account.display_name, &account.email)).await)
 }
 
+/// Messages opened before may read differently once the keyring changes.
+async fn change_keys<T: Send + 'static>(
+    state: &AppState,
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Cmd<T> {
+    let result = fail(blocking(work).await)?;
+    state.opened_pgp.lock().unwrap().clear();
+    Ok(result)
+}
+
 /// Import keys from a file the user picks. Returns the names on them.
 #[tauri::command]
 pub async fn pgp_import_file(app: AppHandle, state: Shared<'_>) -> Cmd<Vec<String>> {
-    let names = fail(
-        blocking(move || {
-            let Some(path) = app
-                .dialog()
-                .file()
-                .blocking_pick_file()
-                .and_then(|p| p.into_path().ok())
-            else {
-                return Ok(Vec::new());
-            };
-            let data =
-                std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
-            Gpg::default().import(&data)
-        })
-        .await,
-    )?;
-    state.opened_pgp.lock().unwrap().clear();
-    Ok(names)
+    change_keys(&state, move || {
+        let Some(path) = app
+            .dialog()
+            .file()
+            .blocking_pick_file()
+            .and_then(|p| p.into_path().ok())
+        else {
+            return Ok(Vec::new());
+        };
+        let data = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+        Gpg::default().import(&data)
+    })
+    .await
 }
 
 #[tauri::command]
 pub async fn pgp_import_attachment(state: Shared<'_>, id: i64, index: u32) -> Cmd<Vec<String>> {
     let (_, data) = fail(attachment_bytes(state.inner(), id, index).await)?;
-    let names = fail(blocking(move || Gpg::default().import(&data)).await)?;
-    state.opened_pgp.lock().unwrap().clear();
-    Ok(names)
+    change_keys(&state, move || Gpg::default().import(&data)).await
 }
 
 /// Save the public key of an account to a file. Returns its path.
@@ -842,7 +744,7 @@ pub async fn pgp_export_key(app: AppHandle, email: String) -> Cmd<Option<String>
     fail(
         blocking(move || {
             let gpg = Gpg::default();
-            let data = gpg.export(&own_key(&gpg, &email)?.fingerprint)?;
+            let data = gpg.export(&gpg.require_own_key(&email)?.fingerprint)?;
             let Some(path) = app
                 .dialog()
                 .file()
@@ -861,15 +763,13 @@ pub async fn pgp_export_key(app: AppHandle, email: String) -> Cmd<Option<String>
 
 #[tauri::command]
 pub async fn pgp_mark_verified(state: Shared<'_>, fingerprint: String) -> Cmd<()> {
-    fail(blocking(move || Gpg::default().mark_verified(&fingerprint)).await)?;
-    state.opened_pgp.lock().unwrap().clear();
-    Ok(())
+    change_keys(&state, move || Gpg::default().mark_verified(&fingerprint)).await
 }
 
 /// Try again to open a message, after a wrong passphrase for example.
 #[tauri::command]
-pub fn pgp_retry(state: Shared, id: i64) {
-    state.opened_pgp.lock().unwrap().remove(&id);
+pub fn pgp_retry(state: Shared) {
+    state.opened_pgp.lock().unwrap().clear();
 }
 
 /// Save a draft over its previous version. Returns the id of this version.
@@ -884,13 +784,12 @@ pub async fn save_draft(state: Shared<'_>, draft: smtp::Draft) -> Cmd<String> {
             let sender = account.clone();
             let raw = blocking(move || {
                 let gpg = Gpg::default();
-                let own = if draft.encrypt {
-                    Some(own_key(&gpg, &sender.email)?)
-                } else {
-                    None
-                };
-                let key = own.as_ref().map(|k| k.fingerprint.as_str());
-                Ok(smtp::build_draft(&sender, &draft, &gpg, key)?.formatted())
+                let own = draft
+                    .encrypt
+                    .then(|| gpg.require_own_key(&sender.email))
+                    .transpose()?
+                    .map(|k| k.fingerprint);
+                Ok(smtp::build_draft(&sender, &draft, &gpg, own.as_deref())?.formatted())
             })
             .await?;
             state.with_db(|c| drafts::save(c, &account, &raw, replaces.as_deref()))
@@ -913,11 +812,10 @@ pub async fn open_draft(state: Shared<'_>, id: i64) -> Cmd<drafts::Saved> {
     let state = state.inner().clone();
     fail(
         async {
-            let raw = sync::fetch_body_now(&state, id).await?;
+            let opened = sync::read_message(&state, id).await?;
             let row = state
                 .with_db(|c| store::message(c, id))?
                 .ok_or_else(|| anyhow!("message not found"))?;
-            let opened = pgp::readable(&state, id, &raw).await?;
             if let Some(error) = opened.info.as_ref().and_then(|i| i.error.clone()) {
                 bail!(error);
             }
@@ -949,7 +847,7 @@ pub async fn send_message(state: Shared<'_>, draft: smtp::Draft) -> Cmd<()> {
             let outgoing = draft.clone();
             let message = blocking(move || {
                 let gpg = Gpg::default();
-                let protection = protection_for(&gpg, &sender, &outgoing)?;
+                let protection = gpg.protection(&sender.email, &outgoing)?;
                 smtp::build_protected(&sender, &outgoing, &gpg, &protection)
             })
             .await?;
@@ -1122,7 +1020,7 @@ pub async fn clear_storage(state: Shared<'_>, what: String) -> Cmd<u64> {
     let state = state.inner().clone();
     let worker = state.clone();
     let freed = fail(
-        tokio::task::spawn_blocking(move || {
+        blocking(move || {
             let before = disk_bytes(&worker);
             worker.with_db(|c| {
                 match what.as_str() {
@@ -1136,10 +1034,7 @@ pub async fn clear_storage(state: Shared<'_>, what: String) -> Cmd<u64> {
                 Ok(())
             })?;
             Ok(before.saturating_sub(disk_bytes(&worker)))
-        })
-        .await
-        .map_err(|e| anyhow!(e))
-        .and_then(|r| r),
+        }).await,
     )?;
     for account in fail(state.with_db(store::accounts))? {
         state.emit(crate::state::Event::MailChanged {
@@ -1276,12 +1171,7 @@ pub fn restart_app(app: AppHandle) {
 #[tauri::command]
 pub async fn enter_demo(state: Shared<'_>) -> Cmd<()> {
     let state = state.inner().clone();
-    fail(
-        tokio::task::spawn_blocking(move || state.enter_demo())
-            .await
-            .map_err(|e| anyhow!(e))
-            .and_then(|r| r),
-    )
+    fail(blocking(move || state.enter_demo()).await)
 }
 
 /// Back to the real mailbox. Wallet mode reopens by itself; passphrase mode
@@ -1299,12 +1189,7 @@ pub async fn leave_demo(state: Shared<'_>) -> Cmd<()> {
     })) = KeyConfig::load(&shared.data_dir)
     {
         let worker = shared.clone();
-        fail(
-            tokio::task::spawn_blocking(move || worker.unlock(None))
-                .await
-                .map_err(|e| anyhow!(e))
-                .and_then(|r| r),
-        )?;
+        fail(blocking(move || worker.unlock(None)).await)?;
         sync::start_all(&shared);
     }
     shared.emit(crate::state::Event::Reset);
@@ -1320,31 +1205,26 @@ pub fn install_status() -> crate::install::InstallStatus {
 #[tauri::command]
 pub async fn install_app() -> Cmd<crate::install::InstallStatus> {
     fail(
-        tokio::task::spawn_blocking(|| {
+        blocking(|| {
             let source = crate::update::running_appimage()
                 .ok_or_else(|| anyhow!("only the AppImage download can install itself; this copy was installed another way"))?;
             let places = crate::install::Places::for_user()?;
             crate::install::install(&source, &places)?;
             crate::install::refresh_menus(&places);
             Ok(crate::install::status())
-        })
-        .await
-        .map_err(|e| anyhow!(e))
-        .and_then(|r| r),
+        }).await,
     )
 }
 
 #[tauri::command]
 pub async fn uninstall_app() -> Cmd<crate::install::InstallStatus> {
     fail(
-        tokio::task::spawn_blocking(|| {
+        blocking(|| {
             let places = crate::install::Places::for_user()?;
             crate::install::uninstall(&places)?;
             crate::install::refresh_menus(&places);
             Ok(crate::install::status())
         })
-        .await
-        .map_err(|e| anyhow!(e))
-        .and_then(|r| r),
+        .await,
     )
 }

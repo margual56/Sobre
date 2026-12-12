@@ -8,6 +8,7 @@ pub mod install;
 pub mod mail;
 pub mod net;
 pub mod pgp;
+pub mod private_file;
 pub mod render;
 pub mod state;
 pub mod trust;

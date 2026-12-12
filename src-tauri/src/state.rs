@@ -70,8 +70,8 @@ pub struct AppState {
     pub tray_problem: Mutex<Option<String>>,
     demo: std::sync::atomic::AtomicBool,
     pub compose_drafts: Mutex<HashMap<u32, serde_json::Value>>,
-    /// PGP messages opened in this session.
-    pub opened_pgp: Mutex<HashMap<i64, Arc<crate::pgp::Opened>>>,
+    /// PGP messages opened in this session, by the SHA-256 of their source.
+    pub opened_pgp: Mutex<HashMap<[u8; 32], Arc<crate::pgp::Opened>>>,
     pub pgp_turn: tokio::sync::Mutex<()>,
     sink: Mutex<Option<EventSink>>,
 }
@@ -228,17 +228,10 @@ impl AppState {
 
     /// Drop the key and every decrypted thing held in memory.
     pub fn lock(&self) {
-        for (_, tx) in self.syncers.lock().unwrap().drain() {
-            tx.send(SyncCmd::Stop).ok();
-        }
-        *self.db.lock().unwrap() = None;
-        self.images_allowed.lock().unwrap().clear();
-        self.compose_drafts.lock().unwrap().clear();
-        self.opened_pgp.lock().unwrap().clear();
+        self.close_store();
         if let Ok(mut tokens) = self.access_tokens.try_lock() {
             tokens.clear();
         }
-        self.remove_temp_files();
         self.emit(Event::Locked);
     }
 

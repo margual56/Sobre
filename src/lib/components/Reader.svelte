@@ -59,13 +59,16 @@
     detail.images_trusted = true;
     images = true;
   }
+  let reloads = $state(0);
   async function reopen() {
     if (detail) await open(detail.row.id);
+    reloads++;
   }
-  async function retryPgp() {
-    await attempt(() => api.pgpRetry(detail!.row.id));
-    await reopen();
-  }
+  const retryPgp = () =>
+    attempt(async () => {
+      await api.pgpRetry();
+      await reopen();
+    });
   async function importKey(index: number) {
     const names = await attempt(() => api.pgpImportAttachment(detail!.row.id, index));
     if (!names) return;
@@ -78,7 +81,10 @@
     if (!signature) return;
     const question = `Compare this fingerprint with the one ${signature.signer} gives you in person or by phone, not by email:\n\n${fingerprint(signature.fingerprint)}\n\nAre they the same?`;
     if (!(await ask(question, "They are the same"))) return;
-    if ((await attempt(async () => { await api.pgpMarkVerified(signature.fingerprint); return true; })) === true) await reopen();
+    await attempt(async () => {
+      await api.pgpMarkVerified(signature.fingerprint);
+      await reopen();
+    });
   }
   const isKey = (a: { name: string; mime: string }) => a.mime === "application/pgp-keys" || /\.(asc|gpg|pgp)$/i.test(a.name);
 
@@ -186,9 +192,9 @@
       {/if}
     </header>
 
-    {#key detail}{#key src}
+    {#key `${src}#${reloads}`}
       <iframe class="body" title="Message" sandbox="" {src} referrerpolicy="no-referrer"></iframe>
-    {/key}{/key}
+    {/key}
 
     {#if app.link}
       <footer class="link" class:suspicious={linkSuspicious}>
