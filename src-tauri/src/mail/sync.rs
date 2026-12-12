@@ -695,13 +695,21 @@ async fn backfill_bodies(
     folder: &Folder,
     budget: u32,
 ) -> Result<()> {
-    let missing = state.with_db(|c| {
-        store::missing_bodies(c, folder.id, oldest_kept(folder), PREFETCH_MAX, budget)
+    let (missing, validity) = state.with_db(|c| {
+        let missing =
+            store::missing_bodies(c, folder.id, oldest_kept(folder), PREFETCH_MAX, budget)?;
+        // `folder` may be older than the last sync.
+        let validity = store::folder(c, folder.id)?.and_then(|f| f.uidvalidity);
+        Ok((missing, validity))
     })?;
     if missing.is_empty() {
         return Ok(());
     }
-    conn.session.select(&folder.name).await?;
+    let mailbox = conn.session.select(&folder.name).await?;
+    if imap::renumbered(validity, &mailbox) {
+        state.poke(account.id);
+        return Ok(());
+    }
     for chunk in missing.chunks(BODY_CHUNK) {
         let uids: Vec<u32> = chunk.iter().map(|(_, uid)| *uid).collect();
         let fetched: Vec<_> = conn
@@ -994,6 +1002,43 @@ mod tests {
                 })
         };
         client.until("the new numbers", matches).await;
+    }
+
+    #[tokio::test]
+    async fn text_is_not_stored_under_old_numbers() {
+        let server = FakeServer::start().await;
+        server.deliver("one");
+        server.deliver("two");
+        let client = Client::new(&server);
+        client.sync().await;
+        stop(&client.state, client.account.id);
+        let (state, account) = (&client.state, &client.account);
+        let bodies = || {
+            let count = "SELECT count(*) FROM bodies";
+            state
+                .with_db(|c| Ok(c.query_row(count, [], |r| r.get::<_, i64>(0))?))
+                .unwrap()
+        };
+        let inbox = state
+            .with_db(|c| {
+                c.execute("DELETE FROM bodies", [])?;
+                store::folder_by_role(c, account.id, "inbox")
+            })
+            .unwrap()
+            .unwrap();
+        let mut conn = connect(state, account).await.unwrap();
+        server.contents().mailbox("INBOX").renumber();
+        backfill_bodies(state, account, &mut conn, &inbox, 50)
+            .await
+            .unwrap();
+        assert_eq!(bodies(), 0);
+        sync_folder(state, account, &mut conn, &inbox, false)
+            .await
+            .unwrap();
+        backfill_bodies(state, account, &mut conn, &inbox, 50)
+            .await
+            .unwrap();
+        assert_eq!(bodies(), 2);
     }
 
     #[tokio::test]
