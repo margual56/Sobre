@@ -19,6 +19,10 @@ export interface ComposeInit {
   draftId?: string | null;
   /** Has text that was not saved before moving to another window. */
   unsaved?: boolean;
+  sign?: boolean;
+  encrypt?: boolean;
+  /** Quotes a message that arrived encrypted. */
+  quotesEncrypted?: boolean;
 }
 
 export const app = $state({
@@ -295,11 +299,14 @@ export async function startCompose(kind: "new" | "reply" | "replyAll" | "forward
   const when = new Date(row.date * 1000).toLocaleString();
   const who = row.from_name ? `${row.from_name} <${row.from_addr}>` : row.from_addr;
   const signature = signatureBlock(row.account_id);
+  // Answers to encrypted mail quote it, so they start out encrypted too.
+  const encrypted = detail.pgp?.encrypted ?? false;
+  const secrecy = { sign: encrypted, encrypt: encrypted, quotesEncrypted: encrypted };
   const bare = row.subject.replace(/^((re|fwd?|rv|fw)\s*:\s*)+/i, "");
 
   if (kind === "forward") {
     const header = `---------- Forwarded message ----------\nFrom: ${who}\nDate: ${when}\nSubject: ${row.subject}\nTo: ${extra.to.map((c) => c.addr).join(", ")}\n\n`;
-    app.compose = { accountId: row.account_id, to: "", cc: "", subject: `Fwd: ${bare}`, body: `${signature}\n\n${header}${text}`, inReplyTo: null, references: null, replyToId: null };
+    app.compose = { accountId: row.account_id, to: "", cc: "", subject: `Fwd: ${bare}`, body: `${signature}\n\n${header}${text}`, inReplyTo: null, references: null, replyToId: null, ...secrecy };
     return;
   }
   const mine = ownAddresses();
@@ -314,6 +321,7 @@ export async function startCompose(kind: "new" | "reply" | "replyAll" | "forward
     inReplyTo: extra.message_id,
     references: extra.references,
     replyToId: row.id,
+    ...secrecy,
   };
 }
 

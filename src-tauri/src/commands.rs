@@ -17,6 +17,7 @@ use crate::{
     },
     icons,
     mail::{drafts, imap, ops, parse, smtp, sync},
+    pgp::{self, Gpg, Protection},
     render::{protocol, sanitize::ORIGIN, RenderKind, View},
     state::{AppState, SyncCmd},
     trust::auth::AuthReport,
@@ -353,6 +354,7 @@ pub struct MessageDetail {
     blocked_images: usize,
     deceptive_links: Vec<String>,
     unsubscribe: Option<UnsubscribeOffer>,
+    pgp: Option<pgp::Info>,
     body_url: String,
 }
 
@@ -369,9 +371,13 @@ pub async fn get_message(state: Shared<'_>, id: i64) -> Cmd<MessageDetail> {
             let extra = state
                 .with_db(|c| store::message_extra(c, id))?
                 .ok_or_else(|| anyhow!("message not found"))?;
-            let images_trusted = state.with_db(|c| store::images_trusted(c, &row.from_addr))?;
-            let rendered = protocol::document(&state, id, &raw, View::Auto, false, false);
-            let attachments = parse::parse(&raw)
+            let opened = pgp::readable(&state, id, &raw).await?;
+            let pgp = opened.info.clone();
+            // An image address could carry decrypted text out, so always ask first.
+            let images_trusted = !pgp.as_ref().is_some_and(|p| p.encrypted)
+                && state.with_db(|c| store::images_trusted(c, &row.from_addr))?;
+            let rendered = protocol::document(&state, id, &opened.raw, View::Auto, false, false);
+            let attachments = parse::parse(&opened.raw)
                 .map(|m| parse::attachments(&m))
                 .unwrap_or_default();
             let auth: Option<AuthReport> = extra
@@ -392,7 +398,7 @@ pub async fn get_message(state: Shared<'_>, id: i64) -> Cmd<MessageDetail> {
             let unsubscribe = if failed || outgoing {
                 None
             } else {
-                unsubscribe_plan(&raw, &rendered.document).map(|p| p.offer())
+                unsubscribe_plan(&opened.raw, &rendered.document).map(|p| p.offer())
             };
             let blocked = state.with_db(store::blocked)?;
             Ok(MessageDetail {
@@ -404,6 +410,7 @@ pub async fn get_message(state: Shared<'_>, id: i64) -> Cmd<MessageDetail> {
                 blocked_images: rendered.blocked_images,
                 deceptive_links: rendered.deceptive_links,
                 unsubscribe,
+                pgp,
                 body_url: format!("{ORIGIN}{}/doc", protocol::asset_prefix(&state, id)),
                 attachments,
                 auth,
@@ -520,13 +527,19 @@ pub async fn unsubscribe(state: Shared<'_>, id: i64) -> Cmd<Option<String>> {
 
 /// Plain text of a message, for quoting in a reply.
 #[tauri::command]
-pub fn quote_text(state: Shared, id: i64) -> Cmd<String> {
-    fail(state.with_db(|c| {
-        let raw = store::body(c, id)?.ok_or_else(|| anyhow!("message body is not downloaded"))?;
-        Ok(parse::parse(&raw)
-            .map(|m| parse::any_text(&m))
-            .unwrap_or_default())
-    }))
+pub async fn quote_text(state: Shared<'_>, id: i64) -> Cmd<String> {
+    let opened = fail(readable_body(state.inner(), id).await)?;
+    Ok(parse::parse(&opened.raw)
+        .map(|m| parse::any_text(&m))
+        .unwrap_or_default())
+}
+
+/// A downloaded message, without its PGP layers.
+async fn readable_body(state: &Arc<AppState>, id: i64) -> Result<Arc<pgp::Opened>> {
+    let raw = state
+        .with_db(|c| store::body(c, id))?
+        .ok_or_else(|| anyhow!("message body is not downloaded"))?;
+    pgp::readable(state, id, &raw).await
 }
 
 #[tauri::command]
@@ -604,11 +617,9 @@ pub fn open_link(app: AppHandle, url: String) -> Cmd<()> {
         .map_err(|e| e.to_string())
 }
 
-fn attachment_bytes(state: &AppState, id: i64, index: u32) -> Result<(String, Vec<u8>)> {
-    let raw = state
-        .with_db(|c| store::body(c, id))?
-        .ok_or_else(|| anyhow!("message body is not downloaded"))?;
-    let msg = parse::parse(&raw).ok_or_else(|| anyhow!("message cannot be parsed"))?;
+async fn attachment_bytes(state: &Arc<AppState>, id: i64, index: u32) -> Result<(String, Vec<u8>)> {
+    let opened = readable_body(state, id).await?;
+    let msg = parse::parse(&opened.raw).ok_or_else(|| anyhow!("message cannot be parsed"))?;
     let part = msg
         .attachment(index)
         .ok_or_else(|| anyhow!("no such attachment"))?;
@@ -639,7 +650,7 @@ pub async fn save_attachment(
     id: i64,
     index: u32,
 ) -> Cmd<Option<String>> {
-    let (name, data) = fail(attachment_bytes(&state, id, index))?;
+    let (name, data) = fail(attachment_bytes(state.inner(), id, index).await)?;
     let picked = tokio::task::spawn_blocking(move || {
         app.dialog().file().set_file_name(name).blocking_save_file()
     })
@@ -673,9 +684,9 @@ fn write_private(state: &AppState, name: &str, data: &[u8]) -> Result<std::path:
 }
 
 #[tauri::command]
-pub fn open_attachment(app: AppHandle, state: Shared, id: i64, index: u32) -> Cmd<()> {
+pub async fn open_attachment(app: AppHandle, state: Shared<'_>, id: i64, index: u32) -> Cmd<()> {
+    let (name, data) = fail(attachment_bytes(state.inner(), id, index).await)?;
     fail((|| {
-        let (name, data) = attachment_bytes(&state, id, index)?;
         let path = write_private(&state, &name, &data)?;
         app.opener()
             .open_path(path.to_string_lossy(), None::<&str>)
@@ -697,6 +708,168 @@ pub async fn pick_files(app: AppHandle) -> Cmd<Vec<String>> {
         .collect())
 }
 
+/// Run something slow, such as gpg, away from the async threads.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(work).await?
+}
+
+fn own_key(gpg: &Gpg, email: &str) -> Result<pgp::Key> {
+    gpg.own_key(email)?
+        .ok_or_else(|| anyhow!("there is no PGP key for {email}; create or import one in Settings"))
+}
+
+/// The address in "Name <address>".
+fn bare_address(recipient: &str) -> String {
+    match recipient.rsplit_once('<') {
+        Some((_, rest)) => rest.trim_end_matches('>').trim().to_string(),
+        None => recipient.trim().to_string(),
+    }
+}
+
+fn protection_for(gpg: &Gpg, account: &Account, draft: &smtp::Draft) -> Result<Protection> {
+    if !draft.sign && !draft.encrypt {
+        return Ok(Protection::default());
+    }
+    let own = own_key(gpg, &account.email)?.fingerprint;
+    let mut encrypt_to = Vec::new();
+    if draft.encrypt {
+        // Blind copies must not be given away by the list of keys.
+        let recipients: Vec<(String, bool)> =
+            [(&draft.to, false), (&draft.cc, false), (&draft.bcc, true)]
+                .into_iter()
+                .flat_map(|(list, hidden)| list.iter().map(move |r| (bare_address(r), hidden)))
+                .filter(|(addr, _)| !addr.is_empty())
+                .collect();
+        let addresses: Vec<String> = recipients.iter().map(|(a, _)| a.clone()).collect();
+        for (key, (addr, hidden)) in gpg.keys_for(&addresses)?.into_iter().zip(recipients) {
+            let key = key.ok_or_else(|| anyhow!("there is no PGP key for {addr}"))?;
+            encrypt_to.push((key.fingerprint, hidden));
+        }
+        // So that the copy in Sent can be read.
+        encrypt_to.push((own.clone(), false));
+    }
+    Ok(Protection {
+        sign_with: draft.sign.then_some(own),
+        encrypt_to,
+    })
+}
+
+#[derive(Serialize)]
+pub struct PgpStatus {
+    available: bool,
+    own_key: Option<pgp::Key>,
+    /// Addresses without a usable key.
+    missing: Vec<String>,
+    /// Addresses whose key nobody has confirmed.
+    unverified: Vec<String>,
+}
+
+/// Whether mail from `email` to these recipients can be signed and encrypted.
+#[tauri::command]
+pub async fn pgp_status(email: String, recipients: Vec<String>) -> Cmd<PgpStatus> {
+    fail(
+        blocking(move || {
+            let gpg = Gpg::default();
+            let mut status = PgpStatus {
+                available: gpg.available(),
+                own_key: None,
+                missing: Vec::new(),
+                unverified: Vec::new(),
+            };
+            if !status.available {
+                return Ok(status);
+            }
+            status.own_key = gpg.own_key(&email)?;
+            let addresses: Vec<String> = recipients.iter().map(|r| bare_address(r)).collect();
+            for (key, addr) in gpg.keys_for(&addresses)?.into_iter().zip(addresses) {
+                match key {
+                    None => status.missing.push(addr),
+                    Some(key) if !key.verified => status.unverified.push(addr),
+                    Some(_) => {}
+                }
+            }
+            Ok(status)
+        })
+        .await,
+    )
+}
+
+#[tauri::command]
+pub async fn pgp_create_key(state: Shared<'_>, account_id: i64) -> Cmd<()> {
+    let account =
+        fail(state.with_db(|c| store::account(c, account_id)))?.ok_or("account not found")?;
+    fail(blocking(move || Gpg::default().create_key(&account.display_name, &account.email)).await)
+}
+
+/// Import keys from a file the user picks. Returns the names on them.
+#[tauri::command]
+pub async fn pgp_import_file(app: AppHandle, state: Shared<'_>) -> Cmd<Vec<String>> {
+    let names = fail(
+        blocking(move || {
+            let Some(path) = app
+                .dialog()
+                .file()
+                .blocking_pick_file()
+                .and_then(|p| p.into_path().ok())
+            else {
+                return Ok(Vec::new());
+            };
+            let data =
+                std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+            Gpg::default().import(&data)
+        })
+        .await,
+    )?;
+    state.opened_pgp.lock().unwrap().clear();
+    Ok(names)
+}
+
+#[tauri::command]
+pub async fn pgp_import_attachment(state: Shared<'_>, id: i64, index: u32) -> Cmd<Vec<String>> {
+    let (_, data) = fail(attachment_bytes(state.inner(), id, index).await)?;
+    let names = fail(blocking(move || Gpg::default().import(&data)).await)?;
+    state.opened_pgp.lock().unwrap().clear();
+    Ok(names)
+}
+
+/// Save the public key of an account to a file. Returns its path.
+#[tauri::command]
+pub async fn pgp_export_key(app: AppHandle, email: String) -> Cmd<Option<String>> {
+    fail(
+        blocking(move || {
+            let gpg = Gpg::default();
+            let data = gpg.export(&own_key(&gpg, &email)?.fingerprint)?;
+            let Some(path) = app
+                .dialog()
+                .file()
+                .set_file_name(format!("{email}.asc"))
+                .blocking_save_file()
+                .and_then(|p| p.into_path().ok())
+            else {
+                return Ok(None);
+            };
+            std::fs::write(&path, data)?;
+            Ok(Some(path.display().to_string()))
+        })
+        .await,
+    )
+}
+
+#[tauri::command]
+pub async fn pgp_mark_verified(state: Shared<'_>, fingerprint: String) -> Cmd<()> {
+    fail(blocking(move || Gpg::default().mark_verified(&fingerprint)).await)?;
+    state.opened_pgp.lock().unwrap().clear();
+    Ok(())
+}
+
+/// Try again to open a message, after a wrong passphrase for example.
+#[tauri::command]
+pub fn pgp_retry(state: Shared, id: i64) {
+    state.opened_pgp.lock().unwrap().remove(&id);
+}
+
 /// Save a draft over its previous version. Returns the id of this version.
 #[tauri::command]
 pub async fn save_draft(
@@ -705,11 +878,26 @@ pub async fn save_draft(
     replaces: Option<String>,
 ) -> Cmd<String> {
     let account_id = draft.account_id;
-    let id = fail(state.with_db(|c| {
-        let account =
-            store::account(c, account_id)?.ok_or_else(|| anyhow!("pick an account first"))?;
-        drafts::save(c, &account, &draft, replaces.as_deref())
-    }))?;
+    let account =
+        fail(state.with_db(|c| store::account(c, account_id)))?.ok_or("pick an account first")?;
+    let id = fail(
+        async {
+            let sender = account.clone();
+            let raw = blocking(move || {
+                let gpg = Gpg::default();
+                let own = if draft.encrypt {
+                    Some(own_key(&gpg, &sender.email)?)
+                } else {
+                    None
+                };
+                let key = own.as_ref().map(|k| k.fingerprint.as_str());
+                Ok(smtp::build_draft(&sender, &draft, &gpg, key)?.formatted())
+            })
+            .await?;
+            state.with_db(|c| drafts::save(c, &account, &raw, replaces.as_deref()))
+        }
+        .await,
+    )?;
     state.poke(account_id);
     state.emit(crate::state::Event::MailChanged { account_id });
     Ok(id)
@@ -730,16 +918,20 @@ pub async fn open_draft(state: Shared<'_>, id: i64) -> Cmd<drafts::Saved> {
             let row = state
                 .with_db(|c| store::message(c, id))?
                 .ok_or_else(|| anyhow!("message not found"))?;
-            let attached = parse::parse(&raw)
+            let opened = pgp::readable(&state, id, &raw).await?;
+            if let Some(error) = opened.info.as_ref().and_then(|i| i.error.clone()) {
+                bail!(error);
+            }
+            let attached = parse::parse(&opened.raw)
                 .map(|m| parse::attachments(&m))
                 .unwrap_or_default();
             let mut files = Vec::new();
             for a in attached {
-                let (name, data) = attachment_bytes(&state, id, a.index)?;
+                let (name, data) = attachment_bytes(&state, id, a.index).await?;
                 let path = write_private(&state, &name, &data)?;
                 files.push(path.to_string_lossy().into_owned());
             }
-            state.with_db(|c| drafts::load(c, row.account_id, &raw, files))
+            state.with_db(|c| drafts::load(c, row.account_id, &opened.raw, files))
         }
         .await,
     )
@@ -756,7 +948,14 @@ pub async fn send_message(state: Shared<'_>, draft: smtp::Draft) -> Cmd<()> {
             let account = state
                 .with_db(|c| store::account(c, draft.account_id))?
                 .ok_or_else(|| anyhow!("pick an account to send from"))?;
-            let message = smtp::build(&account, &draft)?;
+            let sender = account.clone();
+            let outgoing = draft.clone();
+            let message = blocking(move || {
+                let gpg = Gpg::default();
+                let protection = protection_for(&gpg, &sender, &outgoing)?;
+                smtp::build_protected(&sender, &outgoing, &gpg, &protection)
+            })
+            .await?;
             let raw = message.formatted();
             let login = accounts::login_for(&state, &account).await?;
             smtp::send(&account, &login, message).await?;

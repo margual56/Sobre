@@ -82,6 +82,25 @@ export interface Attachment {
   size: number;
 }
 
+export interface PgpKey {
+  fingerprint: string;
+  name: string;
+  verified: boolean;
+}
+
+export interface PgpStatus {
+  available: boolean;
+  own_key: PgpKey | null;
+  missing: string[];
+  unverified: string[];
+}
+
+export interface PgpInfo {
+  encrypted: boolean;
+  error: string | null;
+  signature: { state: "good" | "other_sender" | "bad" | "unknown_key" | "invalid"; signer: string; fingerprint: string; verified: boolean } | null;
+}
+
 export interface MessageDetail {
   row: MessageRow;
   extra: {
@@ -101,6 +120,7 @@ export interface MessageDetail {
   blocked_images: number;
   deceptive_links: string[];
   unsubscribe: { method: "one_click" | "mail" | "link"; target: string } | null;
+  pgp: PgpInfo | null;
   body_url: string;
 }
 
@@ -127,6 +147,8 @@ export interface Draft {
   attachments: string[];
   reply_to_id: number | null;
   draft_id: string | null;
+  sign: boolean;
+  encrypt: boolean;
 }
 
 export type Theme = "system" | "light" | "dark";
@@ -228,6 +250,13 @@ export const api = {
   openComposeWindow: (draft: unknown) => invoke<void>("open_compose_window", { draft }),
   takeComposeDraft: <T>(id: number) => invoke<T | null>("take_compose_draft", { id }),
   closeWindow: () => invoke<void>("close_window"),
+  pgpStatus: (email: string, recipients: string[]) => invoke<PgpStatus>("pgp_status", { email, recipients }),
+  pgpCreateKey: (accountId: number) => invoke<void>("pgp_create_key", { accountId }),
+  pgpImportFile: () => invoke<string[]>("pgp_import_file"),
+  pgpImportAttachment: (id: number, index: number) => invoke<string[]>("pgp_import_attachment", { id, index }),
+  pgpExportKey: (email: string) => invoke<string | null>("pgp_export_key", { email }),
+  pgpMarkVerified: (fingerprint: string) => invoke<void>("pgp_mark_verified", { fingerprint }),
+  pgpRetry: (id: number) => invoke<void>("pgp_retry", { id }),
   saveDraft: (draft: Draft, replaces: string | null) => invoke<string>("save_draft", { draft, replaces }),
   discardDraft: (accountId: number, draftId: string) => invoke<void>("discard_draft", { accountId, draftId }),
   openDraft: <T>(id: number) => invoke<T>("open_draft", { id }),

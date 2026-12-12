@@ -49,6 +49,7 @@ Just curious? You can [try it without signing in](#try-it-without-signing-in).
 - **Several accounts in one inbox**, with search, and a switcher for accounts
   and folders.
 - **Works with any IMAP provider.** Server settings are found from your address.
+- **PGP:** sign, encrypt and read encrypted mail with your GnuPG keys.
 - **Reads HTML, markdown and plain text**, picking the right one per message.
 - **Sender check on every message:** verified, unverified or failed, with the
   reasons a click away.
@@ -83,6 +84,12 @@ the text names a different site than the destination.
 **Forgery is flagged.** Sobre checks the sender's signature (DKIM) and the
 domain's policy (DMARC) itself, and warns about lookalike domains, names that
 show a different address, and replies that go somewhere else.
+
+**PGP is done by GnuPG.** Sobre runs the `gpg` program on your system and never
+sees your private keys or their passphrases. Decrypted text is kept in memory
+only, replies to encrypted mail start out encrypted, and their drafts are
+encrypted to your own key. The subject and the recipients are never encrypted;
+that is how PGP mail works. Sobre does not look up keys on the internet.
 
 **Nothing leaves your computer except to your mail provider.** There is no
 Sobre server and no telemetry. Two optional features contact other sites, and
@@ -162,6 +169,7 @@ Cloudflare's over TLS ([`state.rs`](src-tauri/src/state.rs)).
 | Links cannot open on their own | The window refuses to navigate anywhere a message points; the link is handed to the interface, which shows the real destination and waits for you. Links whose text names another site are flagged. | `allow_navigation` in [`lib.rs`](src-tauri/src/lib.rs); `find_deceptive_links` in [`render/sanitize.rs`](src-tauri/src/render/sanitize.rs) |
 | A sender cannot fake its own verification | Signatures are verified locally with [mail-auth](https://github.com/stalwartlabs/mail-auth) (DKIM, [RFC 6376](https://www.rfc-editor.org/rfc/rfc6376)) and compared with the From domain and its published policy (DMARC, [RFC 7489](https://www.rfc-editor.org/rfc/rfc7489)). An `Authentication-Results` header ([RFC 8601](https://www.rfc-editor.org/rfc/rfc8601)) is believed only when it is the topmost one and was written by your own provider. | `verify`, `decide` and `authserv_is_trusted` in [`trust/auth.rs`](src-tauri/src/trust/auth.rs), with tests; lookalike checks in [`trust/heuristics.rs`](src-tauri/src/trust/heuristics.rs) |
 | Your mail is encrypted on disk | One [SQLCipher](https://www.zetetic.net/sqlcipher/design/) database (AES-256, every page authenticated) holds everything, search index included. In passphrase mode the key comes from Argon2id ([RFC 9106](https://www.rfc-editor.org/rfc/rfc9106); 64 MiB, 3 passes) and is never stored. The window keeps no cache or storage on disk. | [`db/mod.rs`](src-tauri/src/db/mod.rs), [`db/key.rs`](src-tauri/src/db/key.rs); the test `file_is_encrypted_and_wrong_key_fails`; `incognito` in [`lib.rs`](src-tauri/src/lib.rs) |
+| A PGP message shows only what was protected | Only the signed part of a signed message is shown, and encrypted data that was altered is refused. A signature counts for the sender only if the key carries the From address. | `open`, `decrypt` and `signature` in [`pgp.rs`](src-tauri/src/pgp.rs), with tests |
 | An update cannot swap in something else | The download must come from this repository's releases and match the size and SHA-256 GitHub publishes for it, or the old file is left alone. It is not signed by me, so this rests on GitHub and HTTPS. | `pick_update` and `put_in_place` in [`update.rs`](src-tauri/src/update.rs), with tests |
 | What you download is built from this source | Releases are built by GitHub Actions from the tagged commit. The builds are not reproducible, so this is as trustworthy as the workflow file and GitHub. | [`.github/workflows/release.yml`](.github/workflows/release.yml) |
 

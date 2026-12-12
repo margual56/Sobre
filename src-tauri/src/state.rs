@@ -68,6 +68,9 @@ pub struct AppState {
     pub tray_problem: Mutex<Option<String>>,
     demo: std::sync::atomic::AtomicBool,
     pub compose_drafts: Mutex<HashMap<u32, serde_json::Value>>,
+    /// PGP messages opened in this session.
+    pub opened_pgp: Mutex<HashMap<i64, Arc<crate::pgp::Opened>>>,
+    pub pgp_turn: tokio::sync::Mutex<()>,
     sink: Mutex<Option<EventSink>>,
 }
 
@@ -89,6 +92,8 @@ impl AppState {
             verify_slots: Arc::new(Semaphore::new(4)),
             temp_files: Mutex::default(),
             compose_drafts: Mutex::default(),
+            opened_pgp: Mutex::default(),
+            pgp_turn: Default::default(),
             tray_problem: Mutex::default(),
             demo: Default::default(),
             sink: Mutex::new(None),
@@ -191,6 +196,7 @@ impl AppState {
         *self.db.lock().unwrap() = None;
         self.images_allowed.lock().unwrap().clear();
         self.compose_drafts.lock().unwrap().clear();
+        self.opened_pgp.lock().unwrap().clear();
         self.remove_temp_files();
     }
 
@@ -226,6 +232,7 @@ impl AppState {
         *self.db.lock().unwrap() = None;
         self.images_allowed.lock().unwrap().clear();
         self.compose_drafts.lock().unwrap().clear();
+        self.opened_pgp.lock().unwrap().clear();
         if let Ok(mut tokens) = self.access_tokens.try_lock() {
             tokens.clear();
         }

@@ -23,6 +23,8 @@ pub struct Saved {
     pub subject: String,
     pub body: String,
     pub markdown: bool,
+    pub sign: bool,
+    pub encrypt: bool,
     pub files: Vec<String>,
     pub in_reply_to: Option<String>,
     pub references: Option<String>,
@@ -55,18 +57,17 @@ fn forget(conn: &Connection, account_id: i64, draft_id: &str) -> Result<Vec<Stri
     Ok(on_server)
 }
 
-/// Store a draft and queue its upload, replacing the version saved before.
+/// Store a draft, as made by `smtp::build_draft`, and queue its upload, replacing the version saved before.
 /// Returns the Message-ID that identifies this version.
 pub fn save(
     conn: &Connection,
     account: &Account,
-    draft: &smtp::Draft,
+    raw: &[u8],
     replaces: Option<&str>,
 ) -> Result<String> {
     let folder = store::folder_by_role(conn, account.id, "drafts")?
         .ok_or_else(|| anyhow!("this account has no drafts folder"))?;
-    let raw = smtp::build_draft(account, draft)?.formatted();
-    let msg = parse::parse(&raw).ok_or_else(|| anyhow!("the draft cannot be read back"))?;
+    let msg = parse::parse(raw).ok_or_else(|| anyhow!("the draft cannot be read back"))?;
     let envelope = parse::envelope(&msg);
     let message_id = envelope
         .message_id
@@ -89,19 +90,19 @@ pub fn save(
         envelope: &envelope,
     };
     if let Some(id) = store::insert_message(conn, &new)? {
-        let text = parse::any_text(&msg);
+        let summary = parse::summary(&msg);
         store::store_body(
             conn,
             id,
-            &raw,
-            &parse::preview(&text),
-            !parse::attachments(&msg).is_empty(),
-            &text,
+            raw,
+            &summary.preview,
+            summary.has_attachments,
+            &summary.text,
         )?;
     }
     let op = Op::SaveDraft {
         message_id: message_id.clone(),
-        raw: STANDARD.encode(&raw),
+        raw: STANDARD.encode(raw),
         replaces,
     };
     store::push_op(conn, account.id, &serde_json::to_string(&op)?)?;
@@ -158,6 +159,8 @@ pub fn load(conn: &Connection, account_id: i64, raw: &[u8], files: Vec<String>) 
         bcc: address_line(&parse::contacts(msg.bcc())),
         subject: envelope.subject,
         body,
+        sign: parse::raw_header(&msg, smtp::SIGN_HEADER).is_some(),
+        encrypt: parse::raw_header(&msg, smtp::ENCRYPT_HEADER).is_some(),
         markdown: parse::raw_header(&msg, smtp::FORMAT_HEADER).as_deref() == Some("markdown"),
         files,
         in_reply_to: envelope.in_reply_to,
@@ -170,7 +173,10 @@ pub fn load(conn: &Connection, account_id: i64, raw: &[u8], files: Vec<String>) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::{self, key, store::ListQuery};
+    use crate::{
+        db::{self, key, store::ListQuery},
+        pgp::Gpg,
+    };
     use zeroize::Zeroizing;
 
     #[test]
@@ -191,6 +197,12 @@ mod tests {
             store::list_messages(&conn, &query).unwrap()
         };
 
+        let build = |draft: &smtp::Draft| {
+            smtp::build_draft(&account, draft, &Gpg::default(), None)
+                .unwrap()
+                .formatted()
+        };
+
         // Nothing is required yet, and unfinished addresses are tolerated.
         let mut draft = smtp::Draft {
             account_id: account.id,
@@ -198,7 +210,7 @@ mod tests {
             body: "First words".into(),
             ..Default::default()
         };
-        let first = save(&conn, &account, &draft, None).unwrap();
+        let first = save(&conn, &account, &build(&draft), None).unwrap();
         assert_eq!(listed().len(), 1);
         assert!(listed()[0].uid >= store::LOCAL_UID);
 
@@ -211,7 +223,7 @@ mod tests {
         draft.body = "Línea *uno*\n\n-- \nAlex\n\n> quoted\n".into();
         draft.markdown = true;
         draft.in_reply_to = Some("demo-1@northwind.example".into());
-        let second = save(&conn, &account, &draft, Some(&first)).unwrap();
+        let second = save(&conn, &account, &build(&draft), Some(&first)).unwrap();
         assert_ne!(first, second);
         let rows = listed();
         assert_eq!((rows.len(), rows[0].subject.as_str()), (1, "Re: Plans ñ"));

@@ -4,7 +4,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use lettre::{
     address::Envelope,
     message::{
-        header::{ContentType, HeaderName, HeaderValue},
+        header::{ContentTransferEncoding, ContentType, HeaderName, HeaderValue},
         Attachment, Mailbox, MessageBuilder, MultiPart, SinglePart,
     },
     transport::smtp::authentication::{Credentials, Mechanism},
@@ -15,6 +15,7 @@ use serde::Deserialize;
 use crate::{
     accounts::Login,
     db::{key, store::Account},
+    pgp::{Gpg, Protection},
     render,
 };
 
@@ -44,10 +45,16 @@ pub struct Draft {
     /// The saved draft this message started as, to remove it once sent.
     #[serde(default)]
     pub draft_id: Option<String>,
+    #[serde(default)]
+    pub sign: bool,
+    #[serde(default)]
+    pub encrypt: bool,
 }
 
 /// Marks a saved draft that is to be sent as markdown.
 pub const FORMAT_HEADER: &str = "X-Sobre-Format";
+pub const SIGN_HEADER: &str = "X-Sobre-Sign";
+pub const ENCRYPT_HEADER: &str = "X-Sobre-Encrypt";
 
 fn mailbox(text: &str) -> Result<Mailbox> {
     text.trim()
@@ -93,6 +100,16 @@ fn message_id_token(id: &str) -> String {
 }
 
 pub fn build(account: &Account, draft: &Draft) -> Result<Message> {
+    build_protected(account, draft, &Gpg::default(), &Protection::default())
+}
+
+/// Build a message and sign or encrypt its content as asked.
+pub fn build_protected(
+    account: &Account,
+    draft: &Draft,
+    gpg: &Gpg,
+    protection: &Protection,
+) -> Result<Message> {
     if draft
         .to
         .iter()
@@ -112,12 +129,19 @@ pub fn build(account: &Account, draft: &Draft) -> Result<Message> {
     for bcc in draft.bcc.iter().filter(|a| !a.trim().is_empty()) {
         builder = builder.bcc(mailbox(bcc)?);
     }
-    Ok(builder.multipart(content(draft, draft.markdown)?)?)
+    let content = gpg.protect(content(draft, draft.markdown)?, protection)?;
+    Ok(builder.multipart(content)?)
 }
 
 /// Build a message to keep in the drafts folder. Unlike `build` it needs no
-/// recipients, skips addresses that are not valid yet and keeps Bcc.
-pub fn build_draft(account: &Account, draft: &Draft) -> Result<Message> {
+/// recipients, skips addresses that are not valid yet and keeps Bcc. Drafts are
+/// encrypted to the user's own key, and signed only when they are sent.
+pub fn build_draft(
+    account: &Account,
+    draft: &Draft,
+    gpg: &Gpg,
+    own_key: Option<&str>,
+) -> Result<Message> {
     let own = account
         .email
         .parse()
@@ -134,13 +158,27 @@ pub fn build_draft(account: &Account, draft: &Draft) -> Result<Message> {
     for bcc in draft.bcc.iter().filter_map(|a| mailbox(a).ok()) {
         builder = builder.bcc(bcc);
     }
-    if draft.markdown {
-        builder = builder.raw_header(HeaderValue::new(
-            HeaderName::new_from_ascii_str(FORMAT_HEADER),
-            "markdown".into(),
-        ));
+    for (name, value, on) in [
+        (FORMAT_HEADER, "markdown", draft.markdown),
+        (SIGN_HEADER, "yes", draft.sign),
+        (ENCRYPT_HEADER, "yes", draft.encrypt),
+    ] {
+        if on {
+            builder = builder.raw_header(HeaderValue::new(
+                HeaderName::new_from_ascii_str(name),
+                value.into(),
+            ));
+        }
     }
-    Ok(builder.multipart(content(draft, false)?)?)
+    let protection = Protection {
+        sign_with: None,
+        encrypt_to: own_key
+            .map(|k| (k.to_string(), false))
+            .into_iter()
+            .collect(),
+    };
+    let content = gpg.protect(content(draft, false)?, &protection)?;
+    Ok(builder.multipart(content)?)
 }
 
 fn headers(account: &Account, draft: &Draft) -> Result<MessageBuilder> {
@@ -176,6 +214,15 @@ fn headers(account: &Account, draft: &Draft) -> Result<MessageBuilder> {
     Ok(builder)
 }
 
+/// Text in quoted-printable, which keeps trailing spaces and long lines intact.
+/// Signatures would not survive a server that changes either.
+fn text_part(kind: ContentType, text: String) -> SinglePart {
+    SinglePart::builder()
+        .header(kind)
+        .header(ContentTransferEncoding::QuotedPrintable)
+        .body(text)
+}
+
 /// The text and attachments of a message.
 fn content(draft: &Draft, markdown: bool) -> Result<MultiPart> {
     let text = if markdown {
@@ -183,9 +230,11 @@ fn content(draft: &Draft, markdown: bool) -> Result<MultiPart> {
         let page = format!(
             "<!doctype html><html><body style=\"font-family:sans-serif\">{html}</body></html>"
         );
-        MultiPart::alternative_plain_html(draft.body.clone(), page)
+        MultiPart::alternative()
+            .singlepart(text_part(ContentType::TEXT_PLAIN, draft.body.clone()))
+            .singlepart(text_part(ContentType::TEXT_HTML, page))
     } else {
-        MultiPart::mixed().singlepart(SinglePart::plain(draft.body.clone()))
+        MultiPart::mixed().singlepart(text_part(ContentType::TEXT_PLAIN, draft.body.clone()))
     };
     if draft.attachments.is_empty() {
         return Ok(text);

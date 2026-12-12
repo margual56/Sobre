@@ -7,6 +7,7 @@ pub mod icons;
 pub mod install;
 pub mod mail;
 pub mod net;
+pub mod pgp;
 pub mod render;
 pub mod state;
 pub mod trust;
@@ -236,6 +237,13 @@ pub fn run() {
             commands::open_attachment,
             commands::pick_files,
             commands::send_message,
+            commands::pgp_status,
+            commands::pgp_create_key,
+            commands::pgp_import_file,
+            commands::pgp_import_attachment,
+            commands::pgp_export_key,
+            commands::pgp_mark_verified,
+            commands::pgp_retry,
             commands::save_draft,
             commands::discard_draft,
             commands::open_draft,

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { BellOff, Download, ExternalLink, ImageOff, Paperclip, PenLine, ShieldX, TriangleAlert } from "@lucide/svelte";
+  import { BadgeCheck, BellOff, Download, ExternalLink, ImageOff, KeyRound, Lock, Paperclip, PenLine, ShieldX, TriangleAlert } from "@lucide/svelte";
   import { api } from "$lib/api";
   import { app, ask, attempt, editDraft, open, toast } from "$lib/app.svelte";
   import { fileSize, longDate, senderLabel, shortDate } from "$lib/format";
@@ -59,6 +59,29 @@
     detail.images_trusted = true;
     images = true;
   }
+  async function reopen() {
+    if (detail) await open(detail.row.id);
+  }
+  async function retryPgp() {
+    await attempt(() => api.pgpRetry(detail!.row.id));
+    await reopen();
+  }
+  async function importKey(index: number) {
+    const names = await attempt(() => api.pgpImportAttachment(detail!.row.id, index));
+    if (!names) return;
+    toast(`Imported the key of ${names.join(", ")}.`);
+    await reopen();
+  }
+  const fingerprint = (f: string) => f.replace(/(.{4})(?=.)/g, "$1 ");
+  async function verifyKey() {
+    const signature = detail?.pgp?.signature;
+    if (!signature) return;
+    const question = `Compare this fingerprint with the one ${signature.signer} gives you in person or by phone, not by email:\n\n${fingerprint(signature.fingerprint)}\n\nAre they the same?`;
+    if (!(await ask(question, "They are the same"))) return;
+    if ((await attempt(async () => { await api.pgpMarkVerified(signature.fingerprint); return true; })) === true) await reopen();
+  }
+  const isKey = (a: { name: string; mime: string }) => a.mime === "application/pgp-keys" || /\.(asc|gpg|pgp)$/i.test(a.name);
+
   async function save(index: number) {
     const path = await attempt(() => api.saveAttachment(detail!.row.id, index));
     if (path) toast(`Saved to ${path}`);
@@ -111,6 +134,27 @@
         </div>
       </div>
 
+      {#if detail.pgp}
+        {@const s = detail.pgp.signature}
+        <div class="note" class:bad={detail.pgp.error || s?.state === "bad"} class:warn={s?.state === "other_sender" || s?.state === "invalid"}>
+          {#if detail.pgp.encrypted}<Lock size={16} />{:else if s?.state === "good" && s.verified}<BadgeCheck size={16} />{:else}<KeyRound size={16} />{/if}
+          <span>
+            {#if detail.pgp.error}{detail.pgp.error}
+            {:else}
+              {#if detail.pgp.encrypted}Encrypted with PGP.{/if}
+              {#if !s}{detail.row.folder_role === "drafts" ? "Drafts are signed when they are sent." : "Not signed, so PGP does not prove who wrote it."}
+              {:else if s.state === "good" && s.verified}Signed by <b>{s.signer}</b>, whose key you verified.
+              {:else if s.state === "good"}Signed by <b>{s.signer}</b>. You have not verified that this key is theirs.
+              {:else if s.state === "other_sender"}Signed by <b>{s.signer}</b>, which is not the address this message comes from.
+              {:else if s.state === "bad"}<b>The PGP signature is wrong.</b> This message was changed after it was signed.
+              {:else if s.state === "invalid"}Signed with an expired or revoked key of <b>{s.signer}</b>.
+              {:else}Signed with a key you do not have ({s.signer}), so it cannot be checked.{/if}
+            {/if}
+          </span>
+          {#if detail.pgp.error}<button class="btn small" onclick={retryPgp}>Try again</button>{/if}
+          {#if s?.state === "good" && !s.verified}<button class="btn small" onclick={verifyKey}>Verify key…</button>{/if}
+        </div>
+      {/if}
       {#if detail.auth?.verdict === "failed"}
         <div class="note bad"><TriangleAlert size={16} /><span><b>This message may be forged.</b> {detail.auth.summary} Do not follow its links or open its attachments unless you can confirm it another way.</span></div>
       {/if}
@@ -124,7 +168,7 @@
         <div class="note">
           <ImageOff size={16} /><span>Remote images are hidden so the sender cannot tell that you opened this.</span>
           <button class="btn small" onclick={() => (images = true)}>Show images</button>
-          <button class="btn small" onclick={alwaysImages}>Always for {detail.row.from_addr}</button>
+          {#if !detail.pgp?.encrypted}<button class="btn small" onclick={alwaysImages}>Always for {detail.row.from_addr}</button>{/if}
         </div>
       {/if}
       {#if detail.attachments.length}
@@ -134,6 +178,7 @@
               <Paperclip size={14} />
               <button class="name" title="Open with the default program" onclick={() => attempt(() => api.openAttachment(detail.row.id, a.index))}>{a.name}</button>
               <span class="muted">{fileSize(a.size)}</span>
+              {#if isKey(a)}<button class="icon" title="Import this PGP key" onclick={() => importKey(a.index)}><KeyRound size={14} /></button>{/if}
               <button class="icon" title="Save as…" onclick={() => save(a.index)}><Download size={14} /></button>
             </span>
           {/each}
@@ -141,9 +186,9 @@
       {/if}
     </header>
 
-    {#key src}
+    {#key detail}{#key src}
       <iframe class="body" title="Message" sandbox="" {src} referrerpolicy="no-referrer"></iframe>
-    {/key}
+    {/key}{/key}
 
     {#if app.link}
       <footer class="link" class:suspicious={linkSuspicious}>

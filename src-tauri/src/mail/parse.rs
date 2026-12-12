@@ -115,11 +115,35 @@ pub fn preview(text: &str) -> String {
     out.chars().take(180).collect()
 }
 
+/// What the list and the search index keep of a message.
+#[derive(Debug, Default)]
+pub struct Summary {
+    pub preview: String,
+    pub has_attachments: bool,
+    pub text: String,
+}
+
+pub fn summary(msg: &Message) -> Summary {
+    if crate::pgp::is_encrypted(msg) {
+        return Summary {
+            preview: "Encrypted message".into(),
+            ..Default::default()
+        };
+    }
+    let text = any_text(msg);
+    Summary {
+        preview: preview(&text),
+        has_attachments: !attachments(msg).is_empty(),
+        text,
+    }
+}
+
 pub fn attachments(msg: &Message) -> Vec<AttachmentMeta> {
     msg.attachments()
         .enumerate()
         // Inline images are shown in the body, not listed.
         .filter(|(_, p)| !(p.content_id().is_some() && is_inline(p)))
+        .filter(|(_, p)| mime_of(p) != "application/pgp-signature")
         .map(|(i, p)| AttachmentMeta {
             index: i as u32,
             name: p.attachment_name().unwrap_or("attachment").to_string(),

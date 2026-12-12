@@ -1,6 +1,6 @@
 <script lang="ts">
   import { ExternalLink, Paperclip, Send, Trash2, X } from "@lucide/svelte";
-  import { api, type Draft } from "$lib/api";
+  import { api, type Draft, type PgpStatus } from "$lib/api";
   import { app, ask, attempt, signatureBlock, toast, type ComposeInit } from "$lib/app.svelte";
   import { untrack } from "svelte";
   import { errorText } from "$lib/format";
@@ -45,6 +45,18 @@
     if (!signature || body.includes(next)) signature = next;
   }
 
+  let sign = $state(init.sign ?? false);
+  let encrypt = $state(init.encrypt ?? false);
+  let pgp = $state<PgpStatus | null>(null);
+  let pgpToken = 0;
+  async function checkKeys() {
+    const token = ++pgpToken;
+    const email = app.accounts.find((a) => a.id === accountId)?.email ?? "";
+    const status = await api.pgpStatus(email, encrypt ? [...to, ...cc, ...bcc] : []).catch(() => null);
+    if (token === pgpToken) pgp = status;
+  }
+  $effect(() => void checkKeys());
+
   const message = (): Draft => ({
     account_id: accountId,
     to: $state.snapshot(to),
@@ -58,8 +70,10 @@
     attachments: $state.snapshot(files),
     reply_to_id: init.replyToId,
     draft_id: draftId,
+    sign,
+    encrypt,
   });
-  const content = () => JSON.stringify([accountId, to, cc, bcc, subject, body, markdown, files]);
+  const content = () => JSON.stringify([accountId, to, cc, bcc, subject, body, markdown, files, sign, encrypt]);
 
   const AUTOSAVE_MS = 20_000;
   // Every save uploads the attachments again.
@@ -133,7 +147,7 @@
   async function popOut() {
     try {
       await save().catch(() => {});
-      await api.openComposeWindow({ ...init, draftId, unsaved: content() !== saved, accountId, to: to.join(", "), cc: cc.join(", "), bcc: bcc.join(", "), subject, body, markdown, files: $state.snapshot(files) });
+      await api.openComposeWindow({ ...init, draftId, unsaved: content() !== saved, accountId, to: to.join(", "), cc: cc.join(", "), bcc: bcc.join(", "), subject, body, markdown, sign, encrypt, files: $state.snapshot(files) });
       finish();
     } catch (e) {
       error = errorText(e);
@@ -152,6 +166,7 @@
     error = "";
     if (to.length + cc.length + bcc.length === 0) return void (error = "Add at least one recipient.");
     if (!subject.trim() && !(await ask("Send without a subject?", "Send"))) return;
+    if (init.quotesEncrypted && !encrypt && !(await ask("This message quotes one that arrived encrypted. Send it without encryption?", "Send"))) return;
     sending = true;
     try {
       await saving;
@@ -209,13 +224,25 @@
         {/each}
       </div>
     {/if}
+    {#if encrypt}
+      <p class="keys" class:blocked={!!pgp?.missing.length}>
+        {#if pgp?.missing.length}No PGP key for {pgp.missing.join(", ")}. Import one in Settings to send this encrypted.
+        {:else if pgp?.unverified.length}The key for {pgp.unverified.join(", ")} is not verified, so it may belong to someone else. The subject is not encrypted.
+        {:else}The subject and the recipients are not encrypted.{/if}
+      </p>
+    {/if}
     {#if error}<p class="error selectable">{error}</p>{/if}
     <footer>
       <button class="btn primary" disabled={sending || !accountId} onclick={send}><Send size={15} />{sending ? "Sending…" : "Send"}</button>
       <button class="btn" onclick={attach}><Paperclip size={15} />Attach</button>
       <label class="md" title="Also sends a formatted HTML version rendered from the markdown you typed">
-        <input type="checkbox" bind:checked={markdown} /> Format as markdown
+        <input type="checkbox" bind:checked={markdown} /> Markdown
       </label>
+      {#if pgp?.available || sign || encrypt}
+        {@const why = pgp && !pgp.own_key ? "This account has no PGP key. Create or import one in Settings." : ""}
+        <label class="md" title={why || "Let the recipient check that you wrote this"}><input type="checkbox" bind:checked={sign} disabled={!!why && !sign} /> Sign</label>
+        <label class="md" title={why || "Only you and the recipients can read this"}><input type="checkbox" bind:checked={encrypt} disabled={!!why && !encrypt} /> Encrypt</label>
+      {/if}
       <span class="muted hint">{savedAt ? `Draft saved at ${savedAt}` : "Ctrl+Enter to send"}</span>
       <button class="x" title="Discard" onclick={discard}><Trash2 size={16} /></button>
     </footer>
@@ -243,6 +270,8 @@
   .chip button { border: 0; background: none; display: grid; place-items: center; padding: 2px; border-radius: 4px; }
   .chip button:hover { background: var(--hover); }
   .error { padding: 0 16px; }
+  .keys { margin: 8px 16px 0; font-size: 13px; color: var(--muted); }
+  .keys.blocked { color: var(--bad); }
   footer { display: flex; align-items: center; gap: 10px; padding: 12px 16px; border-top: 1px solid var(--line); }
   .md { display: flex; align-items: center; gap: 6px; font-size: 13px; }
   .hint { margin-left: auto; font-size: 12px; }
