@@ -143,6 +143,7 @@ export async function loadMessages() {
     const row = app.grouped ? rows.find((r) => r.thread === thread) : undefined;
     app.selectedId = row?.id ?? null;
     if (!row) app.detail = null;
+    else if (row.folder_role === "drafts") return open(row.id);
   }
   if (app.detail) await loadConversation(app.detail.row.id);
 }

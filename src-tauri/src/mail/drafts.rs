@@ -64,10 +64,6 @@ pub fn save(
         .ok_or_else(|| anyhow!("the draft has no Message-ID"))?;
 
     let tx = conn.unchecked_transaction()?;
-    let replaces = match replaces {
-        Some(old) => forget_local_copy(conn, account.id, old)?,
-        None => Vec::new(),
-    };
     let new = NewMessage {
         account_id: account.id,
         folder_id: folder.id,
@@ -81,6 +77,11 @@ pub fn save(
     if let Some(id) = store::insert_message(conn, &new)? {
         store::store_body(conn, id, raw, &parse::summary(&msg))?;
     }
+    // Only now, because SQLite would give the new row the id of a deleted one.
+    let replaces = match replaces {
+        Some(old) => forget_local_copy(conn, account.id, old)?,
+        None => Vec::new(),
+    };
     let op = Op::SaveDraft {
         message_id: message_id.clone(),
         raw: STANDARD.encode(raw),
@@ -185,6 +186,7 @@ mod tests {
         let first = save(&conn, &account, &build(&draft), None).unwrap();
         assert_eq!(listed().len(), 1);
         assert!(listed()[0].is_local());
+        let first_row = listed()[0].id;
 
         draft.to = vec![
             "Ana Ruiz <ana@example.com>".into(),
@@ -196,8 +198,8 @@ mod tests {
         draft.markdown = true;
         draft.in_reply_to = Some("demo-1@northwind.example".into());
         let second = save(&conn, &account, &build(&draft), Some(&first)).unwrap();
-        assert_ne!(first, second);
         let rows = listed();
+        assert!(first != second && rows[0].id != first_row);
         assert_eq!((rows.len(), rows[0].subject.as_str()), (1, "Re: Plans ñ"));
 
         let ops = store::pending_ops(&conn, account.id).unwrap();
