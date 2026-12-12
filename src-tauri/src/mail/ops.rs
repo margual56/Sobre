@@ -20,17 +20,23 @@ use crate::{
 pub enum Op {
     Flag {
         folder: String,
+        #[serde(default)]
+        validity: Option<i64>,
         uids: Vec<u32>,
         flag: String,
         on: bool,
     },
     Move {
         folder: String,
+        #[serde(default)]
+        validity: Option<i64>,
         uids: Vec<u32>,
         to_role: String,
     },
     Expunge {
         folder: String,
+        #[serde(default)]
+        validity: Option<i64>,
         uids: Vec<u32>,
     },
     Append {
@@ -93,6 +99,7 @@ fn describe(op: &Op) -> String {
             folder,
             uids,
             to_role,
+            ..
         } => {
             let to = match to_role.as_str() {
                 "junk" => "spam",
@@ -100,7 +107,7 @@ fn describe(op: &Op) -> String {
             };
             format!("Moving {} from {folder} to {to}", messages(uids))
         }
-        Op::Expunge { folder, uids } => format!("Deleting {} from {folder}", messages(uids)),
+        Op::Expunge { folder, uids, .. } => format!("Deleting {} from {folder}", messages(uids)),
         Op::Append { role, raw } => format!("Saving “{}” in {role}", subject(raw)),
         Op::SaveDraft { raw, .. } => format!("Uploading the draft “{}”", subject(raw)),
         Op::DiscardDraft { .. } => "Deleting a draft".into(),
@@ -130,7 +137,7 @@ pub fn append_op(role: &str, raw: &[u8]) -> Op {
 pub fn leaving(conn: &Connection, account_id: i64, from: &str) -> Result<HashSet<u32>> {
     let mut out = HashSet::new();
     for (_, payload, _) in store::pending_ops(conn, account_id)? {
-        if let Ok(Op::Move { folder, uids, .. } | Op::Expunge { folder, uids }) =
+        if let Ok(Op::Move { folder, uids, .. } | Op::Expunge { folder, uids, .. }) =
             serde_json::from_str(&payload)
         {
             if folder == from {
@@ -168,11 +175,12 @@ async fn apply(
     match op {
         Op::Flag {
             folder,
+            validity,
             uids,
             flag,
             on,
         } => {
-            conn.session.select(folder).await?;
+            select_unchanged(conn, folder, *validity).await?;
             let sign = if *on { '+' } else { '-' };
             conn.session
                 .uid_store(
@@ -185,17 +193,22 @@ async fn apply(
         }
         Op::Move {
             folder,
+            validity,
             uids,
             to_role,
         } => {
             let target = role_folder(to_role)?;
-            conn.session.select(folder).await?;
+            select_unchanged(conn, folder, *validity).await?;
             imap::move_uids(conn, uids, &target)
                 .await
                 .map_err(to_imap_error)?;
         }
-        Op::Expunge { folder, uids } => {
-            conn.session.select(folder).await?;
+        Op::Expunge {
+            folder,
+            validity,
+            uids,
+        } => {
+            select_unchanged(conn, folder, *validity).await?;
             imap::delete_uids(conn, uids).await.map_err(to_imap_error)?;
         }
         Op::Append { role, raw } => {
@@ -243,6 +256,22 @@ async fn apply(
             let target = role_folder("drafts")?;
             remove_drafts(conn, &target, message_ids, role_folder("trash").ok()).await?;
         }
+    }
+    Ok(())
+}
+
+/// Fails if the server has renumbered the messages since `validity`.
+async fn select_unchanged(
+    conn: &mut Conn,
+    folder: &str,
+    validity: Option<i64>,
+) -> Result<(), async_imap::error::Error> {
+    let mailbox = conn.session.select(folder).await?;
+    if validity.is_some() && validity != mailbox.uid_validity.map(i64::from) {
+        return Err(async_imap::error::Error::No(format!(
+            "the server renumbered the messages in {folder}, so nothing was changed. \
+             Dismiss this and do it again."
+        )));
     }
     Ok(())
 }
@@ -331,23 +360,27 @@ pub async fn run_pending(state: &AppState, account: &Account, conn: &mut Conn) -
 mod tests {
     use super::super::fake_server::{Client, FakeServer};
     use super::*;
+    use crate::db::now;
 
     #[test]
     fn ops_survive_serialisation() {
         let ops = [
             Op::Flag {
                 folder: "INBOX".into(),
+                validity: Some(3),
                 uids: vec![1, 2],
                 flag: "seen".into(),
                 on: true,
             },
             Op::Move {
                 folder: "INBOX".into(),
+                validity: Some(3),
                 uids: vec![7],
                 to_role: "junk".into(),
             },
             Op::Expunge {
                 folder: "Trash".into(),
+                validity: None,
                 uids: vec![9],
             },
             append_op("sent", b"Subject: x\r\n\r\nbody"),
@@ -436,5 +469,30 @@ mod tests {
             .until("the copy", || client.subjects("sent") == ["hi"])
             .await;
         assert_eq!(server.contents().mailbox("Sent").messages.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn renumbered_messages_are_left_alone() {
+        let server = FakeServer::start().await;
+        for subject in ["first", "second", "third"] {
+            server.contents().mailbox("Trash").deliver(subject, now());
+        }
+        let client = Client::new(&server);
+        client.sync().await;
+        let first = client
+            .list("trash")
+            .into_iter()
+            .find(|m| m.subject == "first")
+            .unwrap();
+
+        server.contents().mailbox("Trash").renumber();
+        crate::actions::move_messages(&client.state, &[first.id], "trash").unwrap();
+        client
+            .until("the refusal", || !stuck_now(&client).is_empty())
+            .await;
+        client.until_idle().await;
+        assert_eq!(server.contents().mailbox("Trash").messages.len(), 3);
+        assert_eq!(client.list("trash").len(), 3);
+        assert!(stuck_now(&client)[0].error.contains("renumbered"));
     }
 }

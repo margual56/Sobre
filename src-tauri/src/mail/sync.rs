@@ -4,7 +4,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Result};
 use async_imap::extensions::idle::IdleResponse;
 use futures::TryStreamExt;
 use serde::Serialize;
@@ -701,7 +701,11 @@ pub async fn fetch_body_now(state: &Arc<AppState>, message_id: i64) -> Result<Ve
         .with_db(|c| store::folder(c, row.folder_id))?
         .ok_or_else(|| anyhow!("folder not found"))?;
     let mut conn = connect(state, &account).await?;
-    conn.session.examine(&folder.name).await?;
+    let mailbox = conn.session.examine(&folder.name).await?;
+    if folder.uidvalidity.is_some() && folder.uidvalidity != mailbox.uid_validity.map(i64::from) {
+        state.poke(account.id);
+        bail!("the server renumbered this folder; try again in a moment");
+    }
     let fetched: Vec<_> = conn
         .session
         .uid_fetch(row.uid.to_string(), "(UID BODY.PEEK[])")

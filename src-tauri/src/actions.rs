@@ -12,16 +12,21 @@ use crate::{
     trust::blocklist,
 };
 
-fn grouped(state: &AppState, ids: &[i64]) -> Result<BTreeMap<(i64, String), Vec<MessageRow>>> {
-    let mut groups: BTreeMap<(i64, String), Vec<MessageRow>> = BTreeMap::new();
+#[derive(Default)]
+struct Group {
+    validity: Option<i64>,
+    rows: Vec<MessageRow>,
+}
+
+fn grouped(state: &AppState, ids: &[i64]) -> Result<BTreeMap<(i64, String), Group>> {
+    let mut groups: BTreeMap<(i64, String), Group> = BTreeMap::new();
     state.with_db(|c| {
         for id in ids {
             if let Some(row) = store::message(c, *id)? {
                 if let Some(folder) = store::folder(c, row.folder_id)? {
-                    groups
-                        .entry((row.account_id, folder.name))
-                        .or_default()
-                        .push(row);
+                    let group = groups.entry((row.account_id, folder.name)).or_default();
+                    group.validity = folder.uidvalidity;
+                    group.rows.push(row);
                 }
             }
         }
@@ -45,7 +50,7 @@ pub fn set_flag(state: &AppState, ids: &[i64], flag: &str, on: bool) -> Result<(
         bail!("unknown flag {flag}");
     }
     let groups = grouped(state, ids)?;
-    for ((account_id, folder), rows) in &groups {
+    for ((account_id, folder), Group { validity, rows }) in &groups {
         state.with_db(|c| {
             for r in rows {
                 let (seen, flagged, answered) = match flag {
@@ -70,6 +75,7 @@ pub fn set_flag(state: &AppState, ids: &[i64], flag: &str, on: bool) -> Result<(
             *account_id,
             &Op::Flag {
                 folder: folder.clone(),
+                validity: *validity,
                 uids,
                 flag: flag.into(),
                 on,
@@ -85,7 +91,8 @@ pub fn move_messages(state: &AppState, ids: &[i64], role: &str) -> Result<()> {
         bail!("cannot move to {role}");
     }
     let groups = grouped(state, ids)?;
-    for row in groups.values().flatten().filter(|r| r.is_local()) {
+    let rows = groups.values().flat_map(|g| &g.rows);
+    for row in rows.filter(|r| r.is_local()) {
         if role != "trash" {
             bail!("this draft has not been uploaded yet");
         }
@@ -96,7 +103,7 @@ pub fn move_messages(state: &AppState, ids: &[i64], role: &str) -> Result<()> {
             drafts::discard(state, row.account_id, &message_id)?;
         }
     }
-    for ((account_id, folder), rows) in &groups {
+    for ((account_id, folder), Group { validity, rows }) in &groups {
         let rows: Vec<&MessageRow> = rows.iter().filter(|r| !r.is_local()).collect();
         if rows.is_empty() {
             continue;
@@ -109,6 +116,7 @@ pub fn move_messages(state: &AppState, ids: &[i64], role: &str) -> Result<()> {
         let op = if source_role == role && role == "trash" {
             Op::Expunge {
                 folder: folder.clone(),
+                validity: *validity,
                 uids,
             }
         } else if source_role == role {
@@ -118,6 +126,7 @@ pub fn move_messages(state: &AppState, ids: &[i64], role: &str) -> Result<()> {
         } else {
             Op::Move {
                 folder: folder.clone(),
+                validity: *validity,
                 uids,
                 to_role: role.into(),
             }
