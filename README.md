@@ -162,12 +162,16 @@ Google does not accept your normal password in mail apps. The quick way:
 
 1. Turn on 2-step verification for your Google account, if it is not on.
 2. Create an app password at <https://myaccount.google.com/apppasswords>.
-3. In Sobre, add your Gmail address, choose **Use an app password instead**,
-   and paste it.
+3. In Sobre, add your Gmail address and paste the app password. Spaces do not
+   matter.
+
+Archived messages leave the inbox and stay in All Mail, as on Gmail. The Archive
+folder in Sobre shows messages that are in All Mail and nowhere else.
 
 If you would rather sign in through the browser, so that Sobre never holds a
-password, see [docs/google-oauth.md](docs/google-oauth.md). It needs a one-time
-setup on Google's side. The same page covers Microsoft accounts.
+password, choose **Sign in with Google instead** and see
+[docs/google-oauth.md](docs/google-oauth.md). It needs a one-time setup on
+Google's side. The same page covers Microsoft accounts.
 
 ## Try it without signing in
 

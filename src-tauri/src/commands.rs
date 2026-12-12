@@ -171,7 +171,10 @@ async fn add_account_inner(
     {
         bail!("{email} is already set up");
     }
-    let oauth_provider = match &new.password {
+    let password = new
+        .password
+        .map(|p| accounts::tidy_password(new.config.oauth_provider.as_deref(), p));
+    let oauth_provider = match &password {
         Some(_) => None,
         None => Some(
             new.config
@@ -201,7 +204,7 @@ async fn add_account_inner(
         oauth_provider: oauth_provider.clone(),
     };
 
-    let (secret, login) = match (&oauth_provider, new.password) {
+    let (secret, login) = match (&oauth_provider, password) {
         (Some(provider), _) => {
             let client = accounts::oauth_client(&state, provider)?;
             let tokens = oauth::authorize(&state.http, provider, &client, &email, |url| {
@@ -226,7 +229,20 @@ async fn add_account_inner(
         &account.username,
         &login,
     )
-    .await?;
+    .await
+    .map_err(|e| {
+        if matches!(login, Login::Password(_))
+            && new.config.oauth_provider.as_deref() == Some("google")
+            && e.is::<imap::SignInRejected>()
+        {
+            anyhow!(
+                "Google refused that password. Use a 16-letter app password, \
+                 not the password of your Google account. ({e})"
+            )
+        } else {
+            e
+        }
+    })?;
     conn.session.logout().await.ok();
 
     account.id = state.with_db(|c| {

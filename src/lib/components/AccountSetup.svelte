@@ -33,6 +33,8 @@
         clientId = client.client_id;
         clientSecret = client.client_secret;
         clientSaved = client.client_id !== "";
+        // Browser sign-in needs a Google Cloud project, so offer the app password first.
+        usePassword = config.oauth_provider === "google" && !clientSaved;
       }
     } catch (e) {
       error = errorText(e);
@@ -41,15 +43,18 @@
     }
   }
 
-  // The backend announces the switch and the app reloads itself around it.
-  async function openDemo() {
+  async function attemptHere(action: () => Promise<void>) {
     error = "";
     try {
-      await api.enterDemo();
+      await action();
     } catch (e) {
       error = errorText(e);
     }
   }
+
+  // The backend announces the switch and the app reloads itself around it.
+  const openDemo = () => attemptHere(api.enterDemo);
+  const openAppPasswords = () => attemptHere(() => api.openLink("https://myaccount.google.com/apppasswords"));
 
   async function add() {
     if (!config) return;
@@ -114,6 +119,10 @@
         {/if}
         <button class="linkish" onclick={() => (usePassword = true)}>Use an app password instead</button>
       {:else}
+        {#if provider === "google"}
+          <p>Google does not accept your normal password here. Create an <b>app password</b> for Sobre and paste it below. Your account needs 2-step verification turned on.</p>
+          <button class="linkish" onclick={openAppPasswords}>Create an app password on google.com</button>
+        {/if}
         <label class="field"><span>{provider ? "App password" : "Password"}</span>
           <!-- svelte-ignore a11y_autofocus -->
           <input type="password" bind:value={password} autofocus />

@@ -45,6 +45,14 @@ impl async_imap::Authenticator for XOAuth2 {
     }
 }
 
+/// The server refused the credentials. Connection errors are reported separately.
+#[derive(Debug, thiserror::Error)]
+#[error("sign-in to {host} failed: {reason}")]
+pub struct SignInRejected {
+    host: String,
+    reason: String,
+}
+
 pub struct Conn {
     pub session: Session,
     pub can_move: bool,
@@ -79,7 +87,13 @@ pub async fn connect(host: &str, port: u16, user: &str, login: &Login) -> Result
             .await
             .map_err(|(e, _)| e),
     }
-    .map_err(|e| anyhow!("sign-in to {host} failed: {e}"))?;
+    .map_err(|e| match e {
+        async_imap::error::Error::No(_) => anyhow!(SignInRejected {
+            host: host.to_string(),
+            reason: e.to_string(),
+        }),
+        e => anyhow!("sign-in to {host} failed: {e}"),
+    })?;
 
     let caps = session.capabilities().await?;
     Ok(Conn {
