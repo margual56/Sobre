@@ -10,7 +10,7 @@ use lettre::{
     transport::smtp::authentication::{Credentials, Mechanism},
     AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     accounts::Login,
@@ -19,7 +19,7 @@ use crate::{
     render,
 };
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Draft {
     pub account_id: i64,
     pub to: Vec<String>,
@@ -37,8 +37,6 @@ pub struct Draft {
     pub references: Option<String>,
     #[serde(default)]
     pub attachments: Vec<String>,
-    #[serde(default)]
-    pub reply_to_id: Option<i64>,
     #[serde(default)]
     pub draft_id: Option<String>,
     #[serde(default)]
@@ -246,28 +244,83 @@ fn content(draft: &Draft, markdown: bool) -> Result<MultiPart> {
     Ok(mixed)
 }
 
-pub async fn send(account: &Account, login: &Login, message: Message) -> Result<()> {
-    let builder = if account.smtp_starttls {
-        AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&account.smtp_host)
+type Transport = AsyncSmtpTransport<Tokio1Executor>;
+
+fn transport(account: &Account, login: &Login) -> Result<Transport> {
+    let builder = if cfg!(test) {
+        Ok(Transport::builder_dangerous(&account.smtp_host))
+    } else if account.smtp_starttls {
+        Transport::starttls_relay(&account.smtp_host)
     } else {
-        AsyncSmtpTransport::<Tokio1Executor>::relay(&account.smtp_host)
+        Transport::relay(&account.smtp_host)
     }
     .map_err(|e| anyhow!("SMTP setup failed: {e}"))?
     .port(account.smtp_port);
-    let transport = match login {
+    let builder = match login {
         Login::Password(password) => builder
             .credentials(Credentials::new(account.username.clone(), password.clone()))
             .authentication(vec![Mechanism::Plain, Mechanism::Login]),
         Login::Bearer(token) => builder
             .credentials(Credentials::new(account.username.clone(), token.clone()))
             .authentication(vec![Mechanism::Xoauth2]),
-    }
-    .build();
-    transport
+    };
+    Ok(builder.build())
+}
+
+pub async fn send(account: &Account, login: &Login, message: Message) -> Result<()> {
+    transport(account, login)?
         .send(message)
         .await
         .map_err(|e| anyhow!("sending failed: {e}"))?;
     Ok(())
+}
+
+#[derive(Debug)]
+pub enum Failure {
+    /// Worth trying again later.
+    NotSent(String),
+    Refused(String),
+    /// The server may have taken the message before the connection broke.
+    Unknown(String),
+}
+
+fn failure(error: lettre::transport::smtp::Error, otherwise: fn(String) -> Failure) -> Failure {
+    let why = error.to_string();
+    if error.is_permanent() || error.is_client() {
+        Failure::Refused(why)
+    } else if error.is_transient() {
+        Failure::NotSent(why)
+    } else {
+        otherwise(why)
+    }
+}
+
+pub async fn deliver(
+    account: &Account,
+    login: &Login,
+    recipients: &[String],
+    raw: &[u8],
+) -> Result<(), Failure> {
+    let refused = |e: &dyn std::fmt::Display| Failure::Refused(e.to_string());
+    let from = account.email.parse().map_err(|e| refused(&e))?;
+    let to = recipients
+        .iter()
+        .map(|a| a.parse())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| refused(&e))?;
+    let envelope = Envelope::new(Some(from), to).map_err(|e| refused(&e))?;
+    let transport = transport(account, login).map_err(|e| refused(&e))?;
+
+    // Signing in first tells a message that never left from one that may have.
+    transport
+        .test_connection()
+        .await
+        .map_err(|e| failure(e, Failure::NotSent))?;
+    transport
+        .send_raw(&envelope, raw)
+        .await
+        .map(drop)
+        .map_err(|e| failure(e, Failure::Unknown))
 }
 
 #[cfg(test)]

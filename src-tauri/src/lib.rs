@@ -8,22 +8,27 @@ pub mod install;
 pub mod mail;
 pub mod memory;
 pub mod net;
+pub mod notify;
 pub mod pgp;
 pub mod private_file;
 pub mod render;
 pub mod state;
 pub mod trust;
 pub mod update;
+pub mod wake;
 pub mod window;
 
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
 
 use tauri::{
-    menu::{Menu, MenuItem},
+    image::Image,
+    menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::TrayIconBuilder,
-    AppHandle, Emitter, Manager, RunEvent,
+    AppHandle, Emitter, Manager, RunEvent, Wry,
 };
-use tauri_plugin_notification::NotificationExt as _;
 
 use db::key::{KeyConfig, KeyMode};
 use state::{AppState, Event};
@@ -66,30 +71,89 @@ pub(crate) fn allow_navigation(app: &AppHandle, token: &str, url: &url::Url) -> 
     }
 }
 
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> anyhow::Result<T> {
+    tokio::task::spawn_blocking(work).await?
+}
+
+/// The problem the tray shows, if any.
+#[derive(Default)]
+struct TrayProblem(Mutex<Option<String>>);
+
+fn current_problem(state: &AppState) -> Option<String> {
+    let troubles: Vec<i64> = state.troubles.lock().unwrap().keys().copied().collect();
+    match troubles[..] {
+        [] => {}
+        [id] => {
+            let account = state.with_db(|c| db::store::account(c, id)).ok()??;
+            return Some(format!("No mail from {}", account.email));
+        }
+        _ => return Some(format!("No mail from {} accounts", troubles.len())),
+    }
+    if state.with_db(db::outbox::any_failed).ok()? {
+        return Some("A message was not sent".into());
+    }
+    match state.with_db(db::store::stuck_count).ok()? {
+        0 => None,
+        1 => Some("A change did not reach the server".into()),
+        n => Some(format!("{n} changes did not reach the server")),
+    }
+}
+
+fn tray_icon(app: &AppHandle, problem: bool) -> tauri::Result<Image<'static>> {
+    let icon = app
+        .default_window_icon()
+        .ok_or(tauri::Error::InvalidIcon(std::io::Error::other("no icon")))?;
+    let (width, height) = (icon.width(), icon.height());
+    let mut rgba = icon.rgba().to_vec();
+    if problem {
+        let radius = width as i64 * 2 / 9;
+        let (x0, y0) = (width as i64 - radius - 1, height as i64 - radius - 1);
+        for (i, pixel) in rgba.chunks_exact_mut(4).enumerate() {
+            let (x, y) = (i as i64 % width as i64, i as i64 / width as i64);
+            if (x - x0).pow(2) + (y - y0).pow(2) <= radius.pow(2) {
+                pixel.copy_from_slice(&[0xe0, 0x35, 0x35, 0xff]);
+            }
+        }
+    }
+    Ok(Image::new_owned(rgba, width, height))
+}
+
+fn tray_menu(app: &AppHandle, problem: Option<&str>) -> tauri::Result<Menu<Wry>> {
+    let menu = Menu::new(app)?;
+    if let Some(problem) = problem {
+        menu.append(&MenuItem::with_id(
+            app,
+            "problem",
+            problem,
+            true,
+            None::<&str>,
+        )?)?;
+        menu.append(&PredefinedMenuItem::separator(app)?)?;
+    }
+    for (id, text) in [
+        ("open", "Open"),
+        ("check", "Check now"),
+        ("compose", "New message"),
+        ("lock", "Lock now"),
+        ("quit", "Quit"),
+    ] {
+        menu.append(&MenuItem::with_id(app, id, text, true, None::<&str>)?)?;
+    }
+    Ok(menu)
+}
+
 fn build_tray(app: &AppHandle) -> tauri::Result<()> {
-    let open = MenuItem::with_id(app, "open", "Open", true, None::<&str>)?;
-    let check = MenuItem::with_id(app, "check", "Check now", true, None::<&str>)?;
-    let compose = MenuItem::with_id(app, "compose", "New message", true, None::<&str>)?;
-    let lock = MenuItem::with_id(app, "lock", "Lock now", true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&open, &check, &compose, &lock, &quit])?;
     TrayIconBuilder::with_id("main")
-        .icon(
-            app.default_window_icon()
-                .cloned()
-                .ok_or(tauri::Error::InvalidIcon(std::io::Error::other("no icon")))?,
-        )
+        .icon(tray_icon(app, false)?)
         .tooltip("Sobre")
-        .menu(&menu)
+        .menu(&tray_menu(app, None)?)
         .on_menu_event(|app, event| {
             let state = app.state::<Arc<AppState>>();
             match event.id().as_ref() {
-                "open" => window::show_main(app),
-                "check" => {
-                    for (_, tx) in state.syncers.lock().unwrap().iter() {
-                        tx.send(state::SyncCmd::Poke).ok();
-                    }
-                }
+                "open" | "problem" => window::show_main(app),
+                "check" => state.poke_all(),
                 "compose" => window::compose(app),
                 "lock" => {
                     if state.mode() == Some(KeyMode::Passphrase) {
@@ -104,12 +168,33 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
+fn update_tray(app: &AppHandle, state: &AppState) -> tauri::Result<()> {
+    let Some(tray) = app.tray_by_id("main") else {
+        return Ok(());
+    };
+    let tip = match state.with_db(db::store::unread_count) {
+        Ok(0) => "Sobre".to_string(),
+        Ok(n) => format!("Sobre: {n} unread"),
+        Err(_) => "Sobre (locked)".to_string(),
+    };
+    tray.set_tooltip(Some(tip))?;
+
+    let problem = current_problem(state);
+    let shown = app.state::<TrayProblem>();
+    if std::mem::replace(&mut *shown.0.lock().unwrap(), problem.clone()) != problem {
+        tray.set_icon(Some(tray_icon(app, problem.is_some())?))?;
+        tray.set_menu(Some(tray_menu(app, problem.as_deref())?))?;
+    }
+    Ok(())
+}
+
 fn on_event(app: &AppHandle, state: &AppState, event: Event) {
     match &event {
         Event::NewMail {
             from,
             subject,
             count,
+            message_id,
             ..
         } => {
             let enabled = state
@@ -124,13 +209,26 @@ fn on_event(app: &AppHandle, state: &AppState, event: Event) {
                 } else {
                     from.clone()
                 };
-                app.notification()
-                    .builder()
-                    .title(title)
-                    .body(subject)
-                    .show()
-                    .ok();
+                notify::show(app, title, subject.clone(), Some(*message_id));
             }
+        }
+        Event::Trouble {
+            account_id,
+            problem: Some(problem),
+            sign_in: true,
+        } => {
+            let account = state.with_db(|c| db::store::account(c, *account_id));
+            if let Ok(Some(account)) = account {
+                notify::show(
+                    app,
+                    format!("Cannot sign in to {}", account.email),
+                    format!("New mail will not arrive until this is fixed. {problem}"),
+                    None,
+                );
+            }
+        }
+        Event::NotSent { error } => {
+            notify::show(app, "Your message was not sent".into(), error.clone(), None)
         }
         Event::Locked => {
             // Compose windows hold decrypted text.
@@ -142,20 +240,37 @@ fn on_event(app: &AppHandle, state: &AppState, event: Event) {
         }
         _ => {}
     }
-    match &event {
-        Event::MailChanged { .. } | Event::Locked => {
-            if let Some(tray) = app.tray_by_id("main") {
-                let tip = match state.with_db(db::store::unread_count) {
-                    Ok(0) => "Sobre".to_string(),
-                    Ok(n) => format!("Sobre: {n} unread"),
-                    Err(_) => "Sobre (locked)".to_string(),
-                };
-                tray.set_tooltip(Some(tip)).ok();
-            }
-        }
-        _ => {}
+    if let Event::MailChanged { .. }
+    | Event::Trouble { .. }
+    | Event::StuckChanged
+    | Event::OutboxChanged
+    | Event::NotSent { .. }
+    | Event::Locked
+    | Event::Reset = event
+    {
+        update_tray(app, state)
+            .map_err(|e| log::warn!("updating the tray: {e}"))
+            .ok();
     }
     app.emit("backend", &event).ok();
+}
+
+/// Returns whether quitting has to wait.
+fn finish_sending(app: &AppHandle) -> bool {
+    static TRIED: AtomicBool = AtomicBool::new(false);
+    let state = app.state::<Arc<AppState>>().inner().clone();
+    if !mail::outbox::has_untried(&state) || TRIED.swap(true, Ordering::Relaxed) {
+        return false;
+    }
+    for window in app.webview_windows().into_values() {
+        window.hide().ok();
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        mail::outbox::finish(&state).await;
+        app.exit(0);
+    });
+    true
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -192,7 +307,6 @@ pub fn run() {
         }))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec!["--minimized"]),
@@ -228,17 +342,25 @@ pub fn run() {
             commands::unsubscribe,
             commands::set_flag,
             commands::move_messages,
+            commands::undo_move,
             commands::block_sender,
             commands::unblock_sender,
             commands::list_blocked,
             commands::trust_images,
             commands::sync_now,
             commands::search_server,
+            commands::account_troubles,
+            commands::stuck_changes,
+            commands::retry_change,
+            commands::dismiss_change,
             commands::open_link,
             commands::save_attachment,
             commands::open_attachment,
             commands::pick_files,
             commands::send_message,
+            commands::list_outbox,
+            commands::send_now,
+            commands::withdraw_message,
             commands::pgp_status,
             commands::pgp_create_key,
             commands::pgp_import_file,
@@ -277,6 +399,7 @@ pub fn run() {
                 }
             }));
             app.manage(state.clone());
+            app.manage(TrayProblem::default());
 
             let demo = std::env::args().any(|a| a == "--demo");
             if demo {
@@ -299,6 +422,14 @@ pub fn run() {
                     Err(e) => log::error!("could not open the mail store: {e:#}"),
                 }
             }
+
+            tauri::async_runtime::spawn(mail::outbox::run(state.clone()));
+            let woken = state.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Err(e) = wake::watch(woken).await {
+                    log::warn!("cannot tell when the computer wakes up: {e:#}");
+                }
+            });
 
             let tray_problem = if !tray_available() {
                 Some("missing-library".to_string())
@@ -324,6 +455,11 @@ pub fn run() {
         RunEvent::ExitRequested {
             code: None, api, ..
         } if app.state::<Arc<AppState>>().has_tray() => api.prevent_exit(),
+        RunEvent::ExitRequested { api, code, .. }
+            if code != Some(tauri::RESTART_EXIT_CODE) && finish_sending(app) =>
+        {
+            api.prevent_exit()
+        }
         _ => {}
     });
 }

@@ -146,7 +146,6 @@ export interface Draft {
   in_reply_to: string | null;
   references: string | null;
   attachments: string[];
-  reply_to_id: number | null;
   draft_id: string | null;
   sign: boolean;
   encrypt: boolean;
@@ -200,6 +199,11 @@ export type BackendEvent =
   | { type: "message_updated"; id: number }
   | { type: "new_mail"; account_id: number; from: string; subject: string; count: number }
   | { type: "sync_status"; account_id: number; state: string; detail: string }
+  | { type: "trouble"; account_id: number; problem: string | null }
+  | { type: "queued"; id: number }
+  | { type: "stuck_changed" }
+  | { type: "outbox_changed" }
+  | { type: "not_sent" }
   | { type: "sent" }
   | { type: "theme_changed" }
   | { type: "reset" }
@@ -209,6 +213,22 @@ export interface ServerMatches {
   ids: number[];
   more: boolean;
   failed: string[];
+}
+
+export interface Outgoing {
+  id: number;
+  account: string;
+  subject: string;
+  stage: "waiting" | "sending" | "failed";
+  attempts: number;
+  error: string;
+}
+
+export interface StuckChange {
+  id: number;
+  account: string;
+  what: string;
+  error: string;
 }
 
 export const api = {
@@ -236,19 +256,24 @@ export const api = {
   messages: (query: ListQuery) => invoke<MessageRow[]>("list_messages", { query }),
   message: (id: number) => invoke<MessageDetail>("get_message", { id }),
   conversation: (id: number) => invoke<MessageRow[]>("get_conversation", { id }),
-  conversationIds: (id: number) => invoke<number[]>("conversation_ids", { id }),
+  conversationIds: (ids: number[]) => invoke<number[]>("conversation_ids", { ids }),
   quoteText: (id: number) => invoke<string>("quote_text", { id }),
   unsubscribe: (id: number) => invoke<string | null>("unsubscribe", { id }),
   senderIcon: (domain: string, verified: boolean) => invoke<string | null>("sender_icon", { domain, verified }),
 
   setFlag: (ids: number[], flag: "seen" | "flagged", on: boolean) => invoke<void>("set_flag", { ids, flag, on }),
-  move: (ids: number[], role: "trash" | "junk" | "archive" | "inbox") => invoke<void>("move_messages", { ids, role }),
+  move: (ids: number[], role: "trash" | "junk" | "archive" | "inbox") => invoke<number[]>("move_messages", { ids, role }),
+  undoMove: (changes: number[]) => invoke<void>("undo_move", { changes }),
   block: (pattern: string) => invoke<string>("block_sender", { pattern }),
   unblock: (pattern: string) => invoke<void>("unblock_sender", { pattern }),
   blocked: () => invoke<string[]>("list_blocked"),
   trustImages: (addr: string, trusted: boolean) => invoke<void>("trust_images", { addr, trusted }),
   syncNow: () => invoke<void>("sync_now"),
   searchServer: (accountId: number | null, folderId: number | null, text: string) => invoke<ServerMatches>("search_server", { accountId, folderId, text }),
+  troubles: () => invoke<Record<number, string>>("account_troubles"),
+  stuckChanges: () => invoke<StuckChange[]>("stuck_changes"),
+  retryChange: (id: number) => invoke<void>("retry_change", { id }),
+  dismissChange: (id: number) => invoke<void>("dismiss_change", { id }),
   openLink: (url: string) => invoke<void>("open_link", { url }),
 
   saveAttachment: (id: number, index: number) => invoke<string | null>("save_attachment", { id, index }),
@@ -268,6 +293,9 @@ export const api = {
   saveDraft: (draft: Draft) => invoke<string>("save_draft", { draft }),
   discardDraft: (accountId: number, draftId: string) => invoke<void>("discard_draft", { accountId, draftId }),
   openDraft: <T>(id: number) => invoke<T>("open_draft", { id }),
+  outbox: () => invoke<Outgoing[]>("list_outbox"),
+  sendNow: (id: number) => invoke<void>("send_now", { id }),
+  withdraw: (id: number) => invoke<{ draft: Draft; files_lost: boolean }>("withdraw_message", { id }),
   send: (draft: Draft) => invoke<void>("send_message", { draft }),
 
   stats: () => invoke<Stats>("get_stats"),

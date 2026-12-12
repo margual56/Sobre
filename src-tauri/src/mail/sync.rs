@@ -1,27 +1,31 @@
 use std::{
     collections::HashSet,
+    convert::Infallible,
     sync::{atomic::Ordering, Arc},
     time::Duration,
 };
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Result};
 use async_imap::extensions::idle::IdleResponse;
 use futures::TryStreamExt;
 use serde::Serialize;
-use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
+use tokio::sync::{
+    mpsc::{unbounded_channel, UnboundedReceiver},
+    watch,
+};
 
 use super::{
-    imap::{self, Conn},
-    ops, parse,
+    imap::{self, Conn, Failure},
+    ops, outbox, parse,
 };
 use crate::{
-    accounts::login_for,
+    accounts::{login_for, SignInRejected},
     db::{
         self,
         store::{self, Account, Folder, NewMessage},
     },
     memory, pgp,
-    state::{AppState, Event, SyncCmd},
+    state::{AppState, Event, SyncCmd, Syncer, Trouble},
     trust::{self, blocklist},
 };
 
@@ -36,24 +40,26 @@ pub fn start(state: &Arc<AppState>, account_id: i64) {
     if state.is_demo() {
         return;
     }
-    let (tx, rx) = unbounded_channel();
-    if let Some(old) = state.syncers.lock().unwrap().insert(account_id, tx) {
-        old.send(SyncCmd::Stop).ok();
-    }
-    let state = state.clone();
-    tokio::spawn(async move { run_account(state, account_id, rx).await });
+    let (commands, rx) = unbounded_channel();
+    let (reconnect, reconnects) = watch::channel(());
+    let syncer = Syncer {
+        commands,
+        reconnect,
+    };
+    state.syncers.lock().unwrap().insert(account_id, syncer);
+    tokio::spawn(run_account(state.clone(), account_id, rx, reconnects));
 }
 
 pub fn start_all(state: &Arc<AppState>) {
+    state.outbox_changed.notify_one();
     for account in state.with_db(store::accounts).unwrap_or_default() {
         start(state, account.id);
     }
 }
 
 pub fn stop(state: &AppState, account_id: i64) {
-    if let Some(tx) = state.syncers.lock().unwrap().remove(&account_id) {
-        tx.send(SyncCmd::Stop).ok();
-    }
+    clear_trouble(state, account_id);
+    state.syncers.lock().unwrap().remove(&account_id);
 }
 
 fn status(state: &AppState, account_id: i64, s: &str, detail: impl Into<String>) {
@@ -64,25 +70,87 @@ fn status(state: &AppState, account_id: i64, s: &str, detail: impl Into<String>)
     });
 }
 
-async fn run_account(state: Arc<AppState>, account_id: i64, mut rx: UnboundedReceiver<SyncCmd>) {
-    let mut backoff = 15;
+fn report_trouble(state: &AppState, account_id: i64, error: &anyhow::Error) {
+    let trouble = Trouble {
+        text: format!("{error:#}"),
+        sign_in: error.is::<SignInRejected>(),
+    };
+    let known = state
+        .troubles
+        .lock()
+        .unwrap()
+        .insert(account_id, trouble.clone());
+    if known.as_ref() != Some(&trouble) {
+        state.emit(Event::Trouble {
+            account_id,
+            problem: Some(trouble.text),
+            sign_in: trouble.sign_in && !known.is_some_and(|k| k.sign_in),
+        });
+    }
+}
+
+fn clear_trouble(state: &AppState, account_id: i64) {
+    if state.troubles.lock().unwrap().remove(&account_id).is_some() {
+        state.emit(Event::Trouble {
+            account_id,
+            problem: None,
+            sign_in: false,
+        });
+    }
+}
+
+const FIRST_RETRY: u64 = 15;
+
+#[derive(Default)]
+struct History {
+    ever_synced: bool,
+    failed_before: bool,
+}
+
+async fn run_account(
+    state: Arc<AppState>,
+    account_id: i64,
+    mut rx: UnboundedReceiver<SyncCmd>,
+    mut reconnects: watch::Receiver<()>,
+) {
+    let mut history = History::default();
     loop {
-        let Ok(Some(account)) = state.with_db(|c| store::account(c, account_id)) else {
-            return;
-        };
-        match session(&state, &account, &mut rx).await {
-            Ok(()) => return,
-            Err(e) => {
-                log::warn!("sync for account {account_id} stopped: {e:#}");
-                status(&state, account_id, "error", format!("{e:#}"));
+        tokio::select! {
+            biased;
+            asked = reconnects.changed() => {
+                if asked.is_err() {
+                    return;
+                }
+                // What was saved before the interruption has not been announced.
+                state.emit(Event::MailChanged { account_id });
             }
+            () = stay_connected(&state, account_id, &mut rx, &mut history) => return,
         }
+    }
+}
+
+/// Can be dropped at any point, which is the same as losing the connection.
+async fn stay_connected(
+    state: &Arc<AppState>,
+    account_id: i64,
+    rx: &mut UnboundedReceiver<SyncCmd>,
+    history: &mut History,
+) {
+    let mut backoff = FIRST_RETRY;
+    while let Ok(Some(account)) = state.with_db(|c| store::account(c, account_id)) {
+        let Err(e) = session(state, &account, rx, history).await;
+        log::warn!("sync for account {account_id} stopped: {e:#}");
+        status(state, account_id, "error", format!("{e:#}"));
+        // One failure is common, for instance while the network comes back.
+        if history.failed_before {
+            report_trouble(state, account_id, &e);
+        } else {
+            backoff = FIRST_RETRY;
+        }
+        history.failed_before = true;
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(backoff)) => backoff = (backoff * 2).min(300),
-            cmd = rx.recv() => match cmd {
-                Some(SyncCmd::Stop) | None => return,
-                Some(_) => backoff = 15,
-            },
+            Some(_) = rx.recv() => backoff = FIRST_RETRY,
         }
     }
 }
@@ -93,23 +161,21 @@ enum Wake {
     Cmd(SyncCmd),
 }
 
-async fn wait(conn: Conn, rx: &mut UnboundedReceiver<SyncCmd>) -> Result<(Conn, Wake)> {
+async fn wait(mut conn: Conn, rx: &mut UnboundedReceiver<SyncCmd>) -> Result<(Conn, Wake)> {
+    let inbox = conn.session.select("INBOX").await?;
+    if conn.synced_inbox != Some(imap::size(&inbox)) {
+        return Ok((conn, Wake::NewData));
+    }
     if !conn.can_idle {
         let wake = tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(60)) => Wake::Timeout,
-            cmd = rx.recv() => Wake::Cmd(cmd.unwrap_or(SyncCmd::Stop)),
+            Some(cmd) = rx.recv() => Wake::Cmd(cmd),
         };
         return Ok((conn, wake));
     }
-    let Conn {
-        session,
-        can_move,
-        can_idle,
-        is_gmail,
-        can_send_literals,
-    } = conn;
-    let mut idle = session.idle();
+    let mut idle = conn.session.idle();
     idle.init().await?;
+    conn.idling.set(true);
     let wake = {
         let (fut, _interrupt) = idle.wait_with_timeout(Duration::from_secs(9 * 60));
         tokio::pin!(fut);
@@ -118,20 +184,12 @@ async fn wait(conn: Conn, rx: &mut UnboundedReceiver<SyncCmd>) -> Result<(Conn, 
                 IdleResponse::NewData(_) => Wake::NewData,
                 _ => Wake::Timeout,
             },
-            cmd = rx.recv() => Wake::Cmd(cmd.unwrap_or(SyncCmd::Stop)),
+            Some(cmd) = rx.recv() => Wake::Cmd(cmd),
         }
     };
-    let session = idle.done().await?;
-    Ok((
-        Conn {
-            session,
-            can_move,
-            can_idle,
-            is_gmail,
-            can_send_literals,
-        },
-        wake,
-    ))
+    conn.idling.set(false);
+    conn.session = idle.done().await?;
+    Ok((conn, wake))
 }
 
 async fn connect(state: &Arc<AppState>, account: &Account) -> Result<Conn> {
@@ -149,28 +207,32 @@ async fn session(
     state: &Arc<AppState>,
     account: &Account,
     rx: &mut UnboundedReceiver<SyncCmd>,
-) -> Result<()> {
+    history: &mut History,
+) -> Result<Infallible> {
     status(state, account.id, "connecting", "");
     let mut conn = connect(state, account).await?;
+    // The full pass below covers everything asked for while connecting.
+    while rx.try_recv().is_ok() {}
 
     status(state, account.id, "syncing", "");
     let folders = imap::list_folders(&mut conn).await?;
     state.with_db(|c| store::sync_folders(c, account.id, &folders))?;
     ops::run_pending(state, account, &mut conn).await?;
-    full_pass(state, account, &mut conn, false).await?;
+    full_pass(state, account, &mut conn, history.ever_synced).await?;
+    *history = History {
+        ever_synced: true,
+        failed_before: false,
+    };
+    clear_trouble(state, account.id);
+    outbox::retry_waiting(state);
 
     loop {
         status(state, account.id, "idle", "");
         memory::return_unused();
-        conn.session.select("INBOX").await?;
-        let (back, wake) = wait(conn, rx).await?;
-        conn = back;
+        let wake;
+        (conn, wake) = wait(conn, rx).await?;
         status(state, account.id, "syncing", "");
         match wake {
-            Wake::Cmd(SyncCmd::Stop) => {
-                conn.session.logout().await.ok();
-                return Ok(());
-            }
             Wake::NewData => {
                 ops::run_pending(state, account, &mut conn).await?;
                 if let Some(inbox) =
@@ -209,6 +271,7 @@ async fn full_pass(
 }
 
 struct Arrival {
+    id: i64,
     uid: u32,
     from: String,
     subject: String,
@@ -265,13 +328,17 @@ async fn fetch_headers(
                     received: f.internal_date().map_or(envelope.date, |d| d.timestamp()),
                     envelope: &envelope,
                 };
-                if store::insert_message(c, &new)?.is_some() && !flags.seen {
+                let Some(id) = store::insert_message(c, &new)? else {
+                    continue;
+                };
+                if !flags.seen {
                     let from = if envelope.from.name.is_empty() {
                         envelope.from.addr.clone()
                     } else {
                         envelope.from.name.clone()
                     };
                     arrived.push(Arrival {
+                        id,
                         uid,
                         from,
                         subject: envelope.subject.clone(),
@@ -303,15 +370,21 @@ async fn sync_folder(
     folder: &Folder,
     notify: bool,
 ) -> Result<()> {
-    let mailbox = match conn.session.select(&folder.name).await {
+    let mailbox = match conn
+        .session
+        .select(&folder.name)
+        .await
+        .map_err(Failure::from)
+    {
         Ok(m) => m,
-        Err(async_imap::error::Error::No(_)) | Err(async_imap::error::Error::Bad(_)) => {
-            return Ok(())
-        }
-        Err(e) => return Err(e.into()),
+        Err(Failure::Lost(e)) => return Err(e.into()),
+        Err(_) => return Ok(()),
     };
+    if folder.role == "inbox" {
+        conn.synced_inbox = Some(imap::size(&mailbox));
+    }
     let validity = mailbox.uid_validity.map(i64::from);
-    if folder.uidvalidity.is_some() && folder.uidvalidity != validity {
+    if imap::renumbered(folder.uidvalidity, &mailbox) {
         state.with_db(|c| store::clear_downloaded(c, folder.id))?;
     }
 
@@ -326,12 +399,7 @@ async fn sync_folder(
     } else {
         conn.session.uid_search(query).await?
     };
-    let (local, leaving) = state.with_db(|c| {
-        Ok((
-            store::downloaded(c, folder.id)?,
-            ops::leaving(c, account.id, &folder.name)?,
-        ))
-    })?;
+    let local = state.with_db(|c| store::downloaded(c, folder.id))?;
     let (held, gone): (Vec<_>, Vec<_>) = local
         .iter()
         .filter(|m| m.received >= since)
@@ -345,7 +413,7 @@ async fn sync_folder(
     let newest_known = known.iter().max().copied().unwrap_or(0);
     let mut wanted: Vec<u32> = server
         .into_iter()
-        .filter(|uid| !known.contains(uid) && !leaving.contains(uid))
+        .filter(|uid| !known.contains(uid))
         .collect();
     wanted.sort_unstable_by(|a, b| b.cmp(a));
 
@@ -359,13 +427,6 @@ async fn sync_folder(
     if let Some(v) = validity {
         state.with_db(|c| store::set_uidvalidity(c, folder.id, v))?;
     }
-    changed |= refresh_flags(state, conn, folder.id, &held).await?;
-
-    if changed {
-        state.emit(Event::MailChanged {
-            account_id: account.id,
-        });
-    }
     let first_sync = folder.uidvalidity != validity;
     if notify && !first_sync && folder.role == "inbox" {
         if let Some(newest) = arrived.first() {
@@ -373,9 +434,17 @@ async fn sync_folder(
                 account_id: account.id,
                 from: newest.from.clone(),
                 subject: newest.subject.clone(),
+                message_id: newest.id,
                 count: arrived.len(),
             });
         }
+    }
+    changed |= refresh_flags(state, conn, folder.id, &held).await?;
+
+    if changed {
+        state.emit(Event::MailChanged {
+            account_id: account.id,
+        });
     }
     Ok(())
 }
@@ -464,16 +533,17 @@ async fn search_folder(
     text: &str,
     ids: &mut Vec<i64>,
 ) -> Result<bool> {
-    let mailbox = match conn.session.examine(&folder.name).await {
+    let mailbox = match conn
+        .session
+        .examine(&folder.name)
+        .await
+        .map_err(Failure::from)
+    {
         Ok(m) => m,
-        Err(async_imap::error::Error::No(_)) | Err(async_imap::error::Error::Bad(_)) => {
-            return Ok(false)
-        }
-        Err(e) => return Err(e.into()),
+        Err(Failure::Lost(e)) => return Err(e.into()),
+        Err(_) => return Ok(false),
     };
-    let renumbered =
-        folder.uidvalidity.is_some() && folder.uidvalidity != mailbox.uid_validity.map(i64::from);
-    if mailbox.exists == 0 || renumbered {
+    if mailbox.exists == 0 || imap::renumbered(folder.uidvalidity, &mailbox) {
         return Ok(false);
     }
 
@@ -615,13 +685,21 @@ async fn backfill_bodies(
     folder: &Folder,
     budget: u32,
 ) -> Result<()> {
-    let missing = state.with_db(|c| {
-        store::missing_bodies(c, folder.id, oldest_kept(folder), PREFETCH_MAX, budget)
+    let (missing, validity) = state.with_db(|c| {
+        let missing =
+            store::missing_bodies(c, folder.id, oldest_kept(folder), PREFETCH_MAX, budget)?;
+        // `folder` may be older than the last sync.
+        let validity = store::folder(c, folder.id)?.and_then(|f| f.uidvalidity);
+        Ok((missing, validity))
     })?;
     if missing.is_empty() {
         return Ok(());
     }
-    conn.session.select(&folder.name).await?;
+    let mailbox = conn.session.select(&folder.name).await?;
+    if imap::renumbered(validity, &mailbox) {
+        state.poke(account.id);
+        return Ok(());
+    }
     for chunk in missing.chunks(BODY_CHUNK) {
         let uids: Vec<u32> = chunk.iter().map(|(_, uid)| *uid).collect();
         let fetched: Vec<_> = conn
@@ -663,7 +741,11 @@ pub async fn fetch_body_now(state: &Arc<AppState>, message_id: i64) -> Result<Ve
         .with_db(|c| store::folder(c, row.folder_id))?
         .ok_or_else(|| anyhow!("folder not found"))?;
     let mut conn = connect(state, &account).await?;
-    conn.session.examine(&folder.name).await?;
+    let mailbox = conn.session.examine(&folder.name).await?;
+    if imap::renumbered(folder.uidvalidity, &mailbox) {
+        state.poke(account.id);
+        bail!("the server renumbered this folder; try again in a moment");
+    }
     let fetched: Vec<_> = conn
         .session
         .uid_fetch(row.uid.to_string(), "(UID BODY.PEEK[])")
@@ -677,4 +759,350 @@ pub async fn fetch_body_now(state: &Arc<AppState>, message_id: i64) -> Result<Ve
         .ok_or_else(|| anyhow!("the server no longer has this message"))?;
     process_body(state, &account, message_id, &raw)?;
     Ok(raw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::fake_server::{Client, FakeServer};
+    use super::*;
+
+    #[tokio::test]
+    async fn new_mail_arrives_while_waiting() {
+        let server = FakeServer::start().await;
+        server.deliver("first");
+        let client = Client::new(&server);
+        client.sync().await;
+        assert_eq!(client.subjects("inbox"), ["first"]);
+
+        server.deliver("second");
+        client
+            .until("a notification", || {
+                client.saw(|e| matches!(e, Event::NewMail { subject, .. } if subject == "second"))
+            })
+            .await;
+        assert_eq!(client.subjects("inbox"), ["second", "first"]);
+    }
+
+    #[tokio::test]
+    async fn a_silent_server_is_given_up_on() {
+        let server = FakeServer::start().await;
+        let client = Client::new(&server);
+        client.sync().await;
+
+        server.contents().silent = true;
+        client.state.poke(client.account.id);
+        client
+            .until("the connection to fail", || {
+                client.saw(|e| {
+                    matches!(e, Event::SyncStatus { detail, .. } if detail.contains("stopped answering"))
+                })
+            })
+            .await;
+
+        server.contents().silent = false;
+        server.deliver("meanwhile");
+        client.state.poke(client.account.id);
+        client
+            .until("a notification", || {
+                client
+                    .saw(|e| matches!(e, Event::NewMail { subject, .. } if subject == "meanwhile"))
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn reconnecting_does_not_wait_for_the_old_connection() {
+        let server = FakeServer::start().await;
+        let client = Client::new(&server);
+        client.sync().await;
+        client
+            .until("IDLE", || server.contents().count("IDLE") == 1)
+            .await;
+        client.state.reconnect_all();
+        client
+            .until("a second IDLE", || server.contents().count("IDLE") == 2)
+            .await;
+        assert_eq!(server.contents().count("DONE"), 0);
+        assert_eq!(server.contents().count("LOGIN"), 2);
+        assert!(!client.saw(|e| matches!(e, Event::SyncStatus { state, .. } if state == "error")));
+    }
+
+    #[tokio::test]
+    async fn reconnecting_interrupts_whatever_is_going_on() {
+        let server = FakeServer::start().await;
+        let client = Client::new(&server);
+        client.sync().await;
+
+        server.contents().silent = true;
+        let before = server.contents().log.len();
+        client.state.poke(client.account.id);
+        client
+            .until("a command without answer", || {
+                server.contents().log.len() > before
+            })
+            .await;
+        server.contents().silent = false;
+        server.deliver("meanwhile");
+        client.state.reconnect_all();
+        client
+            .until("a notification", || {
+                client
+                    .saw(|e| matches!(e, Event::NewMail { subject, .. } if subject == "meanwhile"))
+            })
+            .await;
+        assert!(!client.saw(|e| matches!(e, Event::SyncStatus { state, .. } if state == "error")));
+    }
+
+    #[tokio::test]
+    async fn stopping_closes_the_connection_at_once() {
+        let server = FakeServer::start().await;
+        let client = Client::new(&server);
+        client.sync().await;
+        let state = Arc::downgrade(&client.state);
+        let held = state.strong_count();
+        stop(&client.state, client.account.id);
+        client
+            .until("the task to end", || state.strong_count() < held)
+            .await;
+        client.state.poke(client.account.id);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(server.contents().count("LOGIN"), 1);
+    }
+
+    #[tokio::test]
+    async fn a_revoked_password_is_reported_until_it_works_again() {
+        let server = FakeServer::start().await;
+        let client = Client::new(&server);
+        client.sync().await;
+        let retry = || client.state.poke(client.account.id);
+        let troubled = || !client.state.troubles.lock().unwrap().is_empty();
+
+        server.contents().refuse = Some("LOGIN");
+        client.state.reconnect_all();
+        client
+            .until("the first failure", || {
+                client.saw(|e| matches!(e, Event::SyncStatus { state, .. } if state == "error"))
+            })
+            .await;
+        assert!(!troubled());
+        retry();
+        client.until("the report", troubled).await;
+        assert!(client.saw(|e| matches!(e, Event::Trouble { sign_in: true, .. })));
+
+        server.contents().refuse = None;
+        retry();
+        client.until("the all-clear", || !troubled()).await;
+        assert!(client.saw(|e| matches!(e, Event::Trouble { problem: None, .. })));
+    }
+
+    #[tokio::test]
+    async fn a_revoked_password_is_noticed_after_other_trouble() {
+        let server = FakeServer::start().await;
+        let client = Client::new(&server);
+        let report = |e: anyhow::Error| report_trouble(&client.state, client.account.id, &e);
+        let notices = || client.count(|e| matches!(e, Event::Trouble { sign_in: true, .. }));
+        let rejected = |reason: &str| {
+            SignInRejected {
+                host: "example.invalid".into(),
+                reason: reason.into(),
+            }
+            .into()
+        };
+        report(anyhow!("no network"));
+        assert_eq!(notices(), 0);
+        report(rejected("wrong password"));
+        report(rejected("still wrong"));
+        assert_eq!(notices(), 1);
+    }
+
+    const DAY: i64 = 86_400;
+
+    #[tokio::test]
+    async fn only_recent_mail_is_kept_and_search_finds_the_rest() {
+        let server = FakeServer::start().await;
+        for (subject, days) in [("recent", 1), ("jamón", 100), ("ancient", 400)] {
+            let received = db::now() - days * DAY;
+            server
+                .contents()
+                .mailbox("INBOX")
+                .deliver(subject, received);
+        }
+        server
+            .contents()
+            .mailbox("Drafts")
+            .deliver("old draft", db::now() - 400 * DAY);
+        let client = Client::new(&server);
+        client.sync().await;
+        assert_eq!(client.subjects("inbox"), ["recent"]);
+        assert_eq!(client.subjects("drafts"), ["old draft"]);
+
+        let find = async |text: &str| {
+            let found = search(&client.state, None, None, text).await.unwrap();
+            assert!(found.failed.is_empty());
+            found.ids.len()
+        };
+        assert_eq!(find("ancient").await, 1);
+        assert_eq!(find("jamón").await, 1);
+        assert_eq!(find("\"quoted\" nonsense").await, 0);
+        assert_eq!(find("text of").await, 4);
+        assert_eq!(client.subjects("inbox"), ["recent"]);
+    }
+
+    #[tokio::test]
+    async fn changes_made_elsewhere_show_up() {
+        let server = FakeServer::start().await;
+        for subject in ["deleted", "read", "untouched"] {
+            server.deliver(subject);
+        }
+        let client = Client::new(&server);
+        client.sync().await;
+        let ids = || -> Vec<i64> { client.list("inbox").iter().map(|m| m.id).collect() };
+        let before = ids();
+
+        {
+            let mut contents = server.contents();
+            let messages = &mut contents.mailbox("INBOX").messages;
+            messages.remove(0);
+            messages[0].flags.push("\\Seen".into());
+        }
+        client.state.poke(client.account.id);
+        client
+            .until("the deletion", || client.list("inbox").len() == 2)
+            .await;
+        client
+            .until("the flag", || {
+                client
+                    .list("inbox")
+                    .iter()
+                    .any(|m| m.subject == "read" && m.seen)
+            })
+            .await;
+        assert_eq!(ids(), before[..2]);
+    }
+
+    #[tokio::test]
+    async fn actions_here_reach_the_server() {
+        let server = FakeServer::start().await;
+        server.deliver("hello");
+        let client = Client::new(&server);
+        client.sync().await;
+        let id = client.list("inbox")[0].id;
+        crate::actions::set_flag(&client.state, &[id], "flagged", true).unwrap();
+        crate::actions::move_messages(&client.state, &[id], "archive").unwrap();
+        client
+            .until("the move", || client.subjects("archive") == ["hello"])
+            .await;
+        assert!(client.list("archive")[0].flagged);
+        assert!(server.contents().mailbox("INBOX").messages.is_empty());
+
+        let id = client.list("archive")[0].id;
+        crate::actions::move_messages(&client.state, &[id], "trash").unwrap();
+        client
+            .until("the deletion", || client.subjects("trash") == ["hello"])
+            .await;
+        let id = client.list("trash")[0].id;
+        crate::actions::move_messages(&client.state, &[id], "trash").unwrap();
+        client
+            .until("the purge", || {
+                server.contents().mailbox("Trash").messages.is_empty()
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_renumbered_folder_is_fetched_again() {
+        let server = FakeServer::start().await;
+        for subject in ["one", "two", "three"] {
+            server.deliver(subject);
+        }
+        let client = Client::new(&server);
+        client.sync().await;
+        server.contents().mailbox("INBOX").renumber();
+        client.state.poke(client.account.id);
+        let matches = || {
+            let local = client.list("inbox");
+            let contents = &mut server.contents();
+            let remote = contents.mailbox("INBOX");
+            local.len() == 3
+                && local.iter().all(|m| {
+                    let i = remote.messages.iter().position(|r| r.uid == m.uid);
+                    i.is_some_and(|i| remote.subjects()[i] == m.subject)
+                })
+        };
+        client.until("the new numbers", matches).await;
+    }
+
+    #[tokio::test]
+    async fn text_is_not_stored_under_old_numbers() {
+        let server = FakeServer::start().await;
+        server.deliver("one");
+        server.deliver("two");
+        let client = Client::new(&server);
+        client.sync().await;
+        stop(&client.state, client.account.id);
+        let (state, account) = (&client.state, &client.account);
+        let bodies = || {
+            let count = "SELECT count(*) FROM bodies";
+            state
+                .with_db(|c| Ok(c.query_row(count, [], |r| r.get::<_, i64>(0))?))
+                .unwrap()
+        };
+        let inbox = state
+            .with_db(|c| {
+                c.execute("DELETE FROM bodies", [])?;
+                store::folder_by_role(c, account.id, "inbox")
+            })
+            .unwrap()
+            .unwrap();
+        let mut conn = connect(state, account).await.unwrap();
+        server.contents().mailbox("INBOX").renumber();
+        backfill_bodies(state, account, &mut conn, &inbox, 50)
+            .await
+            .unwrap();
+        assert_eq!(bodies(), 0);
+        sync_folder(state, account, &mut conn, &inbox, false)
+            .await
+            .unwrap();
+        backfill_bodies(state, account, &mut conn, &inbox, 50)
+            .await
+            .unwrap();
+        assert_eq!(bodies(), 2);
+    }
+
+    #[tokio::test]
+    async fn drafts_are_uploaded_once() {
+        let server = FakeServer::start().await;
+        let client = Client::new(&server);
+        client.sync().await;
+        let mut replaces = None;
+        for body in ["first version", "second version"] {
+            let draft = crate::mail::smtp::Draft {
+                account_id: client.account.id,
+                subject: "plan".into(),
+                body: body.into(),
+                ..Default::default()
+            };
+            let raw =
+                crate::mail::smtp::build_draft(&client.account, &draft, &pgp::Gpg::default(), None)
+                    .unwrap()
+                    .formatted();
+            replaces = client
+                .state
+                .with_db(|c| {
+                    crate::mail::drafts::save(c, &client.account, &raw, replaces.as_deref())
+                })
+                .ok();
+            client
+                .state
+                .send_to_syncer(client.account.id, SyncCmd::Flush);
+            client
+                .until("the upload", || {
+                    let mut contents = server.contents();
+                    let messages = &contents.mailbox("Drafts").messages;
+                    messages.len() == 1 && messages[0].raw.contains(body)
+                })
+                .await;
+        }
+        assert_eq!(client.subjects("drafts"), ["plan"]);
+    }
 }

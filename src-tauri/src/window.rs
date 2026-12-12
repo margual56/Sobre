@@ -15,11 +15,15 @@ use crate::{allow_navigation, memory, state::AppState};
 pub const MAIN_PAGE: &str = "index.html";
 const UNLOAD_AFTER: Duration = Duration::from_secs(30);
 
+fn open_main(app: &AppHandle, page: &str) {
+    create_main(app, page)
+        .map_err(|e| log::error!("opening the window: {e}"))
+        .ok();
+}
+
 pub fn show_main(app: &AppHandle) {
     if !focus_main(app) {
-        create_main(app, MAIN_PAGE)
-            .map_err(|e| log::error!("opening the window: {e}"))
-            .ok();
+        open_main(app, MAIN_PAGE);
     }
 }
 
@@ -27,11 +31,38 @@ pub fn compose(app: &AppHandle) {
     if focus_main(app) {
         app.emit("compose", ()).ok();
     } else {
-        create_main(app, "?compose")
-            .map_err(|e| log::error!("opening the window: {e}"))
-            .ok();
+        open_main(app, "?compose");
     }
 }
+
+pub fn open_message(app: &AppHandle, id: Option<i64>, activation_token: Option<String>) {
+    if app.get_webview_window("main").is_none() {
+        let page = id.map_or(MAIN_PAGE.to_string(), |id| format!("?message={id}"));
+        open_main(app, &page);
+    } else if let Some(id) = id {
+        app.emit("open-message", id).ok();
+    }
+    if let Some((window, token)) = app.get_webview_window("main").zip(activation_token) {
+        allow_focus(&window, token);
+    }
+    focus_main(app);
+}
+
+#[cfg(target_os = "linux")]
+fn allow_focus(window: &WebviewWindow, token: String) {
+    use gtk::prelude::GtkWindowExt;
+    let shown = window.clone();
+    window
+        .run_on_main_thread(move || {
+            if let Ok(window) = shown.gtk_window() {
+                window.set_startup_id(&token);
+            }
+        })
+        .ok();
+}
+
+#[cfg(not(target_os = "linux"))]
+fn allow_focus(_window: &WebviewWindow, _token: String) {}
 
 fn focus_main(app: &AppHandle) -> bool {
     let Some(window) = app.get_webview_window("main") else {

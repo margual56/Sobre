@@ -1,4 +1,5 @@
 pub mod key;
+pub mod outbox;
 pub mod store;
 pub mod threads;
 
@@ -42,16 +43,27 @@ pub fn open(data_dir: &Path, key: &DbKey) -> Result<Connection> {
     conn.pragma_update(None, "temp_store", "MEMORY")?;
     conn.execute_batch(SCHEMA).context("creating the schema")?;
     add_column(&conn, "accounts", "signature", "TEXT NOT NULL DEFAULT ''")?;
-    add_column(&conn, "messages", "thread", "INTEGER")?;
+    for column in ["thread", "leaving"] {
+        add_column(&conn, "messages", column, "INTEGER")?;
+    }
+    for column in ["stuck", "due"] {
+        add_column(&conn, "pending_ops", column, "INTEGER NOT NULL DEFAULT 0")?;
+    }
     if add_column(&conn, "messages", "received", "INTEGER NOT NULL DEFAULT 0")? {
         conn.execute("UPDATE messages SET received = date", [])?;
     }
     conn.execute_batch(
         "DROP INDEX IF EXISTS messages_by_thread;
          DROP INDEX IF EXISTS messages_by_conversation;
-         CREATE INDEX IF NOT EXISTS messages_by_recent_conversation
-           ON messages (thread, folder_id, date, seen, message_id, received);
-         CREATE INDEX IF NOT EXISTS messages_by_uid ON messages (folder_id, uid, received)",
+         DROP INDEX IF EXISTS messages_by_recent_conversation;
+         CREATE INDEX IF NOT EXISTS messages_by_visible_conversation
+           ON messages (thread, folder_id, leaving, date, seen, message_id, received);
+         CREATE INDEX IF NOT EXISTS messages_by_uid ON messages (folder_id, uid, received);
+         CREATE INDEX IF NOT EXISTS messages_leaving ON messages (leaving)
+           WHERE leaving IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS stuck_ops ON pending_ops (id) WHERE stuck;
+         CREATE VIEW IF NOT EXISTS visible_messages AS
+           SELECT * FROM messages WHERE leaving IS NULL",
     )?;
     threads::assign_missing(&conn)?;
     conn.execute_batch(
@@ -65,11 +77,18 @@ pub fn open(data_dir: &Path, key: &DbKey) -> Result<Connection> {
 }
 
 #[cfg(test)]
-pub fn temporary() -> (Connection, std::path::PathBuf) {
+pub fn temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "sobre-test-{}",
+        "sobre-test-{tag}-{}",
         key::to_hex(&key::random_bytes::<6>())
     ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[cfg(test)]
+pub fn temporary() -> (Connection, std::path::PathBuf) {
+    let dir = temp_dir("db");
     let conn = open(&dir, &zeroize::Zeroizing::new(key::random_bytes::<32>())).unwrap();
     (conn, dir)
 }
@@ -118,15 +137,6 @@ mod tests {
     use super::*;
     use zeroize::Zeroizing;
 
-    fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "sobre-test-{tag}-{}",
-            key::to_hex(&key::random_bytes::<6>())
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
     fn contains(haystack: &[u8], needle: &[u8]) -> bool {
         haystack.windows(needle.len()).any(|w| w == needle)
     }
@@ -162,11 +172,19 @@ mod tests {
         let key: DbKey = Zeroizing::new(key::random_bytes::<32>());
         open(&dir, &key)
             .unwrap()
-            .execute_batch("ALTER TABLE accounts DROP COLUMN signature")
+            .execute_batch(
+                "DROP VIEW visible_messages;
+                 DROP INDEX messages_by_visible_conversation;
+                 DROP INDEX messages_leaving;
+                 ALTER TABLE messages DROP COLUMN leaving;
+                 ALTER TABLE accounts DROP COLUMN signature",
+            )
             .unwrap();
         for _ in 0..2 {
             let conn = open(&dir, &key).unwrap();
             conn.prepare("SELECT signature FROM accounts").unwrap();
+            conn.prepare("SELECT leaving FROM visible_messages")
+                .unwrap();
         }
         std::fs::remove_dir_all(dir).ok();
     }

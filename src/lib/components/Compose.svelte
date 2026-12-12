@@ -65,7 +65,6 @@
     in_reply_to: init.inReplyTo,
     references: init.references,
     attachments: $state.snapshot(files),
-    reply_to_id: init.replyToId,
     draft_id: savedDraft?.id ?? null,
     sign,
     encrypt,
@@ -184,7 +183,7 @@
   <div class="compose" class:standalone>
     {#if !standalone}
       <header>
-        <b>{init.draftId ? "Draft" : init.replyToId ? "Reply" : init.subject.startsWith("Fwd:") ? "Forward" : "New message"}</b>
+        <b>{init.draftId ? "Draft" : init.inReplyTo ? "Reply" : init.subject.startsWith("Fwd:") ? "Forward" : "New message"}</b>
         <span class="row">
           <button class="x" title="Open in a new window" onclick={popOut}><ExternalLink size={16} /></button>
           <button class="x" title="Save and close (Esc)" onclick={close}><X size={18} /></button>

@@ -1,6 +1,6 @@
 <script lang="ts">
   import { Paperclip, ShieldX, Star } from "@lucide/svelte";
-  import { app, attempt, isUnread, select, showMore, showsConversations } from "$lib/app.svelte";
+  import { app, attempt, isUnread, pick, pickThrough, select, showMore, showsConversations } from "$lib/app.svelte";
   import { senderLabel, shortDate } from "$lib/format";
   import Avatar from "./Avatar.svelte";
 
@@ -22,6 +22,12 @@
     return app.serverMatches?.more ? "There are more matches. Add a word to narrow the search." : "";
   });
 
+  function click(e: MouseEvent, id: number) {
+    if (e.shiftKey) pickThrough(id);
+    else if (e.ctrlKey || e.metaKey) pick(id);
+    else void select(id);
+  }
+
   $effect(() => {
     if (app.messages.length > 0 && last >= app.messages.length) void attempt(showMore);
   });
@@ -41,7 +47,7 @@
   {:else}
     <div style:height="{first * ROW}px"></div>
     {#each visible as m (m.id)}
-      <button class="row" class:selected={m.id === app.selectedId} class:unread={isUnread(m)} onclick={() => select(m.id)}>
+      <button class="row" class:selected={app.picked.length ? app.picked.includes(m.id) : m.id === app.selectedId} class:unread={isUnread(m)} onclick={(e) => click(e, m.id)}>
         <Avatar name={m.from_name} addr={m.from_addr} verified={m.auth_verdict === "verified"} />
         <span class="text">
           <span class="top">

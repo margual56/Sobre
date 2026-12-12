@@ -12,7 +12,7 @@ use anyhow::{anyhow, bail, Result};
 use mail_auth::MessageAuthenticator;
 use rusqlite::Connection;
 use serde::Serialize;
-use tokio::sync::{mpsc::UnboundedSender, Semaphore};
+use tokio::sync::{mpsc::UnboundedSender, watch, Notify, Semaphore};
 use zeroize::Zeroizing;
 
 use crate::db::{
@@ -33,6 +33,7 @@ pub enum Event {
         account_id: i64,
         from: String,
         subject: String,
+        message_id: i64,
         count: usize,
     },
     SyncStatus {
@@ -40,16 +41,43 @@ pub enum Event {
         state: String,
         detail: String,
     },
+    /// An account stopped getting mail, or gets it again.
+    Trouble {
+        account_id: i64,
+        problem: Option<String>,
+        /// The server has just begun to reject the password.
+        sign_in: bool,
+    },
+    Queued {
+        id: i64,
+    },
+    StuckChanged,
+    OutboxChanged,
+    NotSent {
+        error: String,
+    },
     Sent,
     ThemeChanged,
     Locked,
     Reset,
 }
 
+/// Why an account gets no mail.
+#[derive(Clone, PartialEq)]
+pub struct Trouble {
+    pub text: String,
+    pub sign_in: bool,
+}
+
 pub enum SyncCmd {
     Poke,
     Flush,
-    Stop,
+}
+
+/// Dropping it stops the account.
+pub struct Syncer {
+    pub commands: UnboundedSender<SyncCmd>,
+    pub reconnect: watch::Sender<()>,
 }
 
 pub type EventSink = Arc<dyn Fn(Event) + Send + Sync>;
@@ -60,14 +88,18 @@ pub struct AppState {
     pub key_mode: Mutex<Option<KeyMode>>,
     pub token: String,
     pub images_allowed: Mutex<HashSet<i64>>,
-    pub syncers: Mutex<HashMap<i64, UnboundedSender<SyncCmd>>>,
+    pub syncers: Mutex<HashMap<i64, Syncer>>,
     pub access_tokens: tokio::sync::Mutex<HashMap<i64, (String, Instant)>>,
     pub http: reqwest::Client,
     resolver: Mutex<Option<Arc<MessageAuthenticator>>>,
     pub verify_slots: Arc<Semaphore>,
     pub temp_files: Mutex<Vec<PathBuf>>,
     pub tray_problem: Mutex<Option<String>>,
+    pub troubles: Mutex<HashMap<i64, Trouble>>,
     pub search_turn: AtomicU64,
+    pub outbox_changed: Notify,
+    /// The text of encrypted mail in the outbox, to edit it again.
+    pub outgoing_secrets: Mutex<HashMap<i64, String>>,
     pub window_busy: AtomicBool,
     demo: AtomicBool,
     pub compose_drafts: Mutex<HashMap<u32, serde_json::Value>>,
@@ -97,7 +129,10 @@ impl AppState {
             opened_pgp: Mutex::default(),
             pgp_turn: Default::default(),
             tray_problem: Mutex::default(),
+            troubles: Mutex::default(),
             search_turn: Default::default(),
+            outbox_changed: Notify::new(),
+            outgoing_secrets: Mutex::default(),
             window_busy: Default::default(),
             demo: Default::default(),
             sink: Mutex::new(None),
@@ -194,10 +229,10 @@ impl AppState {
     }
 
     fn close_store(&self) {
-        for (_, tx) in self.syncers.lock().unwrap().drain() {
-            tx.send(SyncCmd::Stop).ok();
-        }
+        self.syncers.lock().unwrap().clear();
         *self.db.lock().unwrap() = None;
+        self.troubles.lock().unwrap().clear();
+        self.outgoing_secrets.lock().unwrap().clear();
         self.images_allowed.lock().unwrap().clear();
         self.compose_drafts.lock().unwrap().clear();
         self.opened_pgp.lock().unwrap().clear();
@@ -212,8 +247,8 @@ impl AppState {
         }
         let conn = db::open(&dir, &Zeroizing::new(*b"sobre-demo-mailbox-not-a-secret!"))?;
         crate::demo::seed(&conn)?;
-        *self.db.lock().unwrap() = Some(conn);
         self.demo.store(true, std::sync::atomic::Ordering::Relaxed);
+        *self.db.lock().unwrap() = Some(conn);
         self.emit(Event::Reset);
         Ok(())
     }
@@ -285,8 +320,21 @@ impl AppState {
     }
 
     pub fn send_to_syncer(&self, account_id: i64, cmd: SyncCmd) {
-        if let Some(tx) = self.syncers.lock().unwrap().get(&account_id) {
-            tx.send(cmd).ok();
+        if let Some(syncer) = self.syncers.lock().unwrap().get(&account_id) {
+            syncer.commands.send(cmd).ok();
+        }
+    }
+
+    pub fn poke_all(&self) {
+        for syncer in self.syncers.lock().unwrap().values() {
+            syncer.commands.send(SyncCmd::Poke).ok();
+        }
+    }
+
+    /// Drops every connection at once, whatever it is doing.
+    pub fn reconnect_all(&self) {
+        for syncer in self.syncers.lock().unwrap().values() {
+            syncer.reconnect.send_replace(());
         }
     }
 

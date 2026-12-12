@@ -224,7 +224,7 @@ pub fn find_by_message_id(
     message_id: &str,
 ) -> Result<Vec<(i64, u32)>> {
     let mut stmt = conn.prepare(
-        "SELECT m.id, m.uid FROM messages m JOIN folders f ON f.id = m.folder_id
+        "SELECT m.id, m.uid FROM visible_messages m JOIN folders f ON f.id = m.folder_id
          WHERE m.account_id = ?1 AND m.message_id = ?3 AND (?2 IS NULL OR f.role = ?2)
          ORDER BY m.id",
     )?;
@@ -300,10 +300,11 @@ const ROW_COLS: &str = "m.id, m.account_id, m.folder_id, f.role, m.uid, m.subjec
                         m.from_addr, m.date, m.seen, m.flagged, m.answered, m.has_attachments, \
                         m.preview, m.auth_verdict, coalesce(m.thread, -m.id)";
 
-const THREAD_COUNTS: &str = "(SELECT count(DISTINCT coalesce(t.message_id, t.id)) FROM messages t \
+const THREAD_COUNTS: &str =
+    "(SELECT count(DISTINCT coalesce(t.message_id, t.id)) FROM visible_messages t \
                          JOIN folders tf ON tf.id = t.folder_id WHERE t.thread = m.thread \
                          AND (tf.role NOT IN ('junk', 'trash', 'drafts') OR tf.id = m.folder_id)), \
-                        (SELECT count(*) FROM messages t WHERE t.thread = m.thread \
+                        (SELECT count(*) FROM visible_messages t WHERE t.thread = m.thread \
                          AND t.folder_id = m.folder_id AND t.seen = 0)";
 
 fn message_row(r: &Row) -> rusqlite::Result<MessageRow> {
@@ -374,7 +375,7 @@ pub fn list_messages(conn: &Connection, q: &ListQuery) -> Result<Vec<MessageRow>
     let limit = q.limit.unwrap_or(200);
     let fts = q.search.as_deref().and_then(fts_query);
     let sql = format!(
-        "SELECT {ROW_COLS}, {THREAD_COUNTS} FROM messages m JOIN folders f ON f.id = m.folder_id
+        "SELECT {ROW_COLS}, {THREAD_COUNTS} FROM visible_messages m JOIN folders f ON f.id = m.folder_id
          WHERE (?1 IS NULL OR m.account_id = ?1)
            AND (CASE WHEN ?2 IS NOT NULL THEN m.folder_id = ?2
                      WHEN ?5 IS NOT NULL THEN f.role NOT IN ('junk', 'trash')
@@ -383,7 +384,7 @@ pub fn list_messages(conn: &Connection, q: &ListQuery) -> Result<Vec<MessageRow>
                      ELSE m.id IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?5)
                           OR m.id IN (SELECT value FROM json_each(?9)) END)
            AND (?7 = 0 OR ?5 IS NOT NULL OR f.role = 'drafts' OR m.thread IS NULL OR NOT EXISTS (
-                SELECT 1 FROM messages newer WHERE newer.thread = m.thread
+                SELECT 1 FROM visible_messages newer WHERE newer.thread = m.thread
                    AND newer.folder_id = m.folder_id AND newer.received >= ?8
                    AND (newer.date, newer.id) > (m.date, m.id)))
          ORDER BY m.date DESC, m.id DESC LIMIT ?4 OFFSET ?6"
@@ -411,7 +412,7 @@ pub fn list_messages(conn: &Connection, q: &ListQuery) -> Result<Vec<MessageRow>
 pub fn message(conn: &Connection, id: i64) -> Result<Option<MessageRow>> {
     Ok(conn
         .query_row(
-            &format!("SELECT {ROW_COLS}, 1, 0 FROM messages m JOIN folders f ON f.id = m.folder_id WHERE m.id = ?1"),
+            &format!("SELECT {ROW_COLS}, 1, 0 FROM visible_messages m JOIN folders f ON f.id = m.folder_id WHERE m.id = ?1"),
             [id],
             message_row,
         )
@@ -423,7 +424,7 @@ pub fn conversation(conn: &Connection, id: i64) -> Result<Vec<MessageRow>> {
         return Ok(Vec::new());
     };
     let sql = format!(
-        "SELECT {ROW_COLS}, 1, 0, coalesce(m.message_id, m.id) FROM messages m
+        "SELECT {ROW_COLS}, 1, 0, coalesce(m.message_id, m.id) FROM visible_messages m
          JOIN folders f ON f.id = m.folder_id
          WHERE m.id = ?1 OR (m.thread = ?2
            AND (f.role NOT IN ('junk', 'trash', 'drafts') OR m.folder_id = ?3))
@@ -445,15 +446,15 @@ pub fn conversation(conn: &Connection, id: i64) -> Result<Vec<MessageRow>> {
     Ok(out.into_iter().map(|(row, _)| row).collect())
 }
 
-pub fn conversation_in_folder(conn: &Connection, id: i64) -> Result<Vec<i64>> {
+pub fn conversations_in_folder(conn: &Connection, ids: &[i64]) -> Result<Vec<i64>> {
     let mut stmt = conn.prepare(
-        "SELECT o.id FROM messages m JOIN folders f ON f.id = m.folder_id JOIN messages o
+        "SELECT DISTINCT o.id FROM visible_messages m JOIN folders f ON f.id = m.folder_id JOIN visible_messages o
             ON o.id = m.id
             OR (o.thread = m.thread AND o.folder_id = m.folder_id AND f.role != 'drafts')
-         WHERE m.id = ?1",
+         WHERE m.id IN (SELECT value FROM json_each(?1))",
     )?;
     let rows = stmt
-        .query_map([id], |r| r.get(0))?
+        .query_map([serde_json::to_string(ids)?], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     Ok(rows)
 }
@@ -619,7 +620,7 @@ pub fn missing_bodies(
     limit: u32,
 ) -> Result<Vec<(i64, u32)>> {
     let mut stmt = conn.prepare(
-        "SELECT m.id, m.uid FROM messages m
+        "SELECT m.id, m.uid FROM visible_messages m
          WHERE m.folder_id = ?1 AND m.size <= ?2 AND m.received >= ?4
            AND NOT EXISTS (SELECT 1 FROM bodies b WHERE b.message_id = m.id)
          ORDER BY m.date DESC LIMIT ?3",
@@ -634,7 +635,7 @@ pub fn missing_bodies(
 
 pub fn old_matches(conn: &Connection, folder_id: i64, text: &str) -> Result<Vec<(i64, u32)>> {
     let mut stmt = conn.prepare(
-        "SELECT id, uid FROM messages WHERE folder_id = ?1 AND uid < ?2 AND received < ?3
+        "SELECT id, uid FROM visible_messages WHERE folder_id = ?1 AND uid < ?2 AND received < ?3
            AND id IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?4)",
     )?;
     let rows = stmt
@@ -656,7 +657,7 @@ pub fn set_auth(conn: &Connection, id: i64, verdict: &str, detail: &str) -> Resu
 
 pub fn unread_count(conn: &Connection) -> Result<i64> {
     Ok(conn.query_row(
-        "SELECT count(*) FROM messages m JOIN folders f ON f.id = m.folder_id WHERE f.role = 'inbox' AND m.seen = 0 AND m.received >= ?1",
+        "SELECT count(*) FROM visible_messages m JOIN folders f ON f.id = m.folder_id WHERE f.role = 'inbox' AND m.seen = 0 AND m.received >= ?1",
         [recent_since()],
         |r| r.get(0),
     )?)
@@ -712,20 +713,74 @@ pub fn trust_images(conn: &Connection, addr: &str, trusted: bool) -> Result<()> 
     Ok(())
 }
 
-pub fn push_op(conn: &Connection, account_id: i64, payload: &str) -> Result<()> {
+pub fn push_op(conn: &Connection, account_id: i64, payload: &str, due: i64) -> Result<i64> {
     conn.execute(
-        "INSERT INTO pending_ops (account_id, payload, created_at) VALUES (?1, ?2, ?3)",
-        params![account_id, payload, now()],
+        "INSERT INTO pending_ops (account_id, payload, due, created_at) VALUES (?1, ?2, ?3, ?4)",
+        params![account_id, payload, due, now()],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+/// Hides the messages until the op is done.
+pub fn set_leaving(conn: &Connection, ids: &[i64], op_id: i64) -> Result<()> {
+    conn.execute(
+        "UPDATE messages SET leaving = ?2 WHERE id IN (SELECT value FROM json_each(?1))",
+        params![serde_json::to_string(ids)?, op_id],
     )?;
     Ok(())
 }
 
-pub fn pending_ops(conn: &Connection, account_id: i64) -> Result<Vec<(i64, String, i64)>> {
+fn show_leaving(conn: &Connection, op_id: i64) -> Result<()> {
+    conn.execute(
+        "UPDATE messages SET leaving = NULL WHERE leaving = ?1",
+        [op_id],
+    )?;
+    Ok(())
+}
+
+/// Returns the account if the op was still waiting.
+pub fn cancel_op(conn: &Connection, id: i64) -> Result<Option<i64>> {
+    show_leaving(conn, id)?;
+    Ok(conn
+        .query_row(
+            "DELETE FROM pending_ops WHERE id = ?1 AND due > ?2 RETURNING account_id",
+            [id, now()],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+pub fn op_account(conn: &Connection, id: i64) -> Result<Option<i64>> {
+    Ok(conn
+        .query_row(
+            "SELECT account_id FROM pending_ops WHERE id = ?1",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+pub struct PendingOp {
+    pub id: i64,
+    pub payload: String,
+    pub attempts: i64,
+    pub due: i64,
+}
+
+pub fn pending_ops(conn: &Connection, account_id: i64) -> Result<Vec<PendingOp>> {
     let mut stmt = conn.prepare(
-        "SELECT id, payload, attempts FROM pending_ops WHERE account_id = ?1 ORDER BY id",
+        "SELECT id, payload, attempts, due FROM pending_ops
+         WHERE account_id = ?1 AND NOT stuck ORDER BY id",
     )?;
     let rows = stmt
-        .query_map([account_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .query_map([account_id], |r| {
+            Ok(PendingOp {
+                id: r.get(0)?,
+                payload: r.get(1)?,
+                attempts: r.get(2)?,
+                due: r.get(3)?,
+            })
+        })?
         .collect::<rusqlite::Result<_>>()?;
     Ok(rows)
 }
@@ -750,16 +805,69 @@ pub fn queued_draft(
 }
 
 pub fn finish_op(conn: &Connection, id: i64) -> Result<()> {
+    let left: Vec<i64> = conn
+        .prepare("SELECT id FROM messages WHERE leaving = ?1")?
+        .query_map([id], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    delete_messages(conn, &left)?;
     conn.execute("DELETE FROM pending_ops WHERE id = ?1", [id])?;
     Ok(())
 }
 
-pub fn fail_op(conn: &Connection, id: i64, error: &str) -> Result<()> {
+pub fn fail_op(conn: &Connection, id: i64, error: &str, stuck: bool) -> Result<()> {
     conn.execute(
-        "UPDATE pending_ops SET attempts = attempts + 1, last_error = ?2 WHERE id = ?1",
-        params![id, error],
+        "UPDATE pending_ops SET attempts = attempts + 1, last_error = ?2, stuck = ?3
+         WHERE id = ?1",
+        params![id, error, stuck],
     )?;
+    if stuck {
+        show_leaving(conn, id)?;
+    }
     Ok(())
+}
+
+pub fn stuck_count(conn: &Connection) -> Result<i64> {
+    Ok(
+        conn.query_row("SELECT count(*) FROM pending_ops WHERE stuck", [], |r| {
+            r.get(0)
+        })?,
+    )
+}
+
+pub struct StuckOp {
+    pub id: i64,
+    pub account: String,
+    pub payload: String,
+    pub error: String,
+}
+
+pub fn stuck_ops(conn: &Connection) -> Result<Vec<StuckOp>> {
+    let mut stmt = conn.prepare(
+        "SELECT o.id, a.email, o.payload, coalesce(o.last_error, '') FROM pending_ops o
+         JOIN accounts a ON a.id = o.account_id WHERE o.stuck ORDER BY o.id",
+    )?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(StuckOp {
+                id: r.get(0)?,
+                account: r.get(1)?,
+                payload: r.get(2)?,
+                error: r.get(3)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(rows)
+}
+
+/// Returns the account to sync.
+pub fn retry_op(conn: &Connection, id: i64) -> Result<Option<i64>> {
+    Ok(conn
+        .query_row(
+            "UPDATE pending_ops SET stuck = 0, attempts = 0 WHERE id = ?1 RETURNING account_id",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?)
 }
 
 pub fn cached_blob(
@@ -861,7 +969,7 @@ mod tests {
             .map(|m| m.date)
             .collect();
         assert_eq!(shown, [1, 3, 4, 5]);
-        let mut here = conversation_in_folder(&conn, last).unwrap();
+        let mut here = conversations_in_folder(&conn, &[last]).unwrap();
         here.sort_unstable();
         let mut expected = [first, last, third];
         expected.sort_unstable();
@@ -869,8 +977,8 @@ mod tests {
 
         let plan: Vec<String> = conn
             .prepare(
-                "EXPLAIN QUERY PLAN SELECT m.id FROM messages m WHERE NOT EXISTS (
-                    SELECT 1 FROM messages newer WHERE newer.thread = m.thread
+                "EXPLAIN QUERY PLAN SELECT m.id FROM visible_messages m WHERE NOT EXISTS (
+                    SELECT 1 FROM visible_messages newer WHERE newer.thread = m.thread
                        AND newer.folder_id = m.folder_id AND newer.received >= 0
                        AND (newer.date, newer.id) > (m.date, m.id))",
             )
@@ -881,7 +989,7 @@ mod tests {
             .unwrap();
         assert!(
             plan.iter()
-                .any(|p| p.contains("COVERING INDEX messages_by_recent_conversation")),
+                .any(|p| p.contains("COVERING INDEX messages_by_visible_conversation")),
             "{plan:?}"
         );
 

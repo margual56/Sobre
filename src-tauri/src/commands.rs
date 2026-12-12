@@ -1,4 +1,7 @@
-use std::sync::{atomic::Ordering, Arc};
+use std::{
+    collections::HashMap,
+    sync::{atomic::Ordering, Arc},
+};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -9,18 +12,18 @@ use tauri_plugin_opener::OpenerExt as _;
 
 use crate::{
     accounts::{self, discovery::ServerConfig, oauth, secrets, Login},
-    actions,
+    actions, blocking,
     db::{
         self,
         key::{self, KeyConfig, KeyMode},
         store::{self, Account, Folder, ListQuery, MessageRow},
     },
     icons,
-    mail::{drafts, imap, ops, parse, smtp, sync},
+    mail::{drafts, imap, ops, outbox, parse, smtp, sync},
     pgp::{self, Gpg},
     private_file,
     render::{protocol, sanitize::ORIGIN, RenderKind, View},
-    state::{AppState, SyncCmd},
+    state::{AppState, Event, SyncCmd},
     trust::auth::AuthReport,
 };
 
@@ -219,7 +222,7 @@ async fn add_account_inner(
     .map_err(|e| {
         if matches!(login, Login::Password(_))
             && new.config.oauth_provider.as_deref() == Some("google")
-            && e.is::<imap::SignInRejected>()
+            && e.is::<accounts::SignInRejected>()
         {
             anyhow!(
                 "Google refused that password. Use a 16-letter app password, \
@@ -315,8 +318,8 @@ pub fn get_conversation(state: Shared, id: i64) -> Cmd<Vec<MessageRow>> {
 }
 
 #[tauri::command]
-pub fn conversation_ids(state: Shared, id: i64) -> Cmd<Vec<i64>> {
-    fail(state.with_db(|c| store::conversation_in_folder(c, id)))
+pub fn conversation_ids(state: Shared, ids: Vec<i64>) -> Cmd<Vec<i64>> {
+    fail(state.with_db(|c| store::conversations_in_folder(c, &ids)))
 }
 
 #[tauri::command]
@@ -530,8 +533,13 @@ pub fn set_flag(state: Shared, ids: Vec<i64>, flag: String, on: bool) -> Cmd<()>
 }
 
 #[tauri::command]
-pub fn move_messages(state: Shared, ids: Vec<i64>, role: String) -> Cmd<()> {
-    fail(actions::move_messages(&state, &ids, &role))
+pub fn move_messages(state: Shared, ids: Vec<i64>, role: String) -> Cmd<Vec<i64>> {
+    fail(actions::move_undoable(&state, &ids, &role))
+}
+
+#[tauri::command]
+pub fn undo_move(state: Shared, changes: Vec<i64>) -> Cmd<()> {
+    fail(actions::undo_move(&state, &changes))
 }
 
 #[tauri::command]
@@ -565,6 +573,36 @@ pub fn sync_now(state: Shared) -> Cmd<()> {
             sync::start(state.inner(), account.id);
         }
     }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn account_troubles(state: Shared) -> HashMap<i64, String> {
+    let troubles = state.troubles.lock().unwrap();
+    troubles
+        .iter()
+        .map(|(id, t)| (*id, t.text.clone()))
+        .collect()
+}
+
+#[tauri::command]
+pub fn stuck_changes(state: Shared) -> Cmd<Vec<ops::Stuck>> {
+    fail(state.with_db(ops::stuck))
+}
+
+#[tauri::command]
+pub fn retry_change(state: Shared, id: i64) -> Cmd<()> {
+    if let Some(account_id) = fail(state.with_db(|c| store::retry_op(c, id)))? {
+        state.poke(account_id);
+    }
+    state.emit(Event::StuckChanged);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn dismiss_change(state: Shared, id: i64) -> Cmd<()> {
+    fail(state.with_db(|c| store::finish_op(c, id)))?;
+    state.emit(Event::StuckChanged);
     Ok(())
 }
 
@@ -673,12 +711,6 @@ pub async fn pick_files(app: AppHandle) -> Cmd<Vec<String>> {
         .filter_map(|p| p.into_path().ok())
         .map(|p| p.display().to_string())
         .collect())
-}
-
-async fn blocking<T: Send + 'static>(
-    work: impl FnOnce() -> Result<T> + Send + 'static,
-) -> Result<T> {
-    tokio::task::spawn_blocking(work).await?
 }
 
 #[tauri::command]
@@ -790,6 +822,17 @@ pub fn discard_draft(state: Shared, account_id: i64, draft_id: String) -> Cmd<()
     fail(drafts::discard(&state, account_id, &draft_id))
 }
 
+fn extract_attachments(state: &AppState, msg: &mail_parser::Message) -> Result<Vec<String>> {
+    parse::attachments(msg)
+        .iter()
+        .map(|a| {
+            let (name, data) = attachment(msg, a.index)?;
+            let path = write_private(state, &name, &data)?;
+            Ok(path.to_string_lossy().into_owned())
+        })
+        .collect()
+}
+
 #[tauri::command]
 pub async fn open_draft(state: Shared<'_>, id: i64) -> Cmd<drafts::Saved> {
     let state = state.inner().clone();
@@ -799,17 +842,8 @@ pub async fn open_draft(state: Shared<'_>, id: i64) -> Cmd<drafts::Saved> {
             let row = state
                 .with_db(|c| store::message(c, id))?
                 .ok_or_else(|| anyhow!("message not found"))?;
-            if let Some(error) = opened.info.as_ref().and_then(|i| i.error.clone()) {
-                bail!(error);
-            }
-            let msg = parse::parse(&opened.raw).ok_or_else(|| anyhow!("unreadable draft"))?;
-            let mut files = Vec::new();
-            for a in parse::attachments(&msg) {
-                let (name, data) = attachment(&msg, a.index)?;
-                let path = write_private(&state, &name, &data)?;
-                files.push(path.to_string_lossy().into_owned());
-            }
-            state.with_db(|c| drafts::load(c, row.account_id, &opened.raw, files))
+            let files = extract_attachments(&state, &opened.message()?)?;
+            drafts::load(row.account_id, &opened.raw, files)
         }
         .await,
     )
@@ -820,50 +854,42 @@ pub async fn send_message(state: Shared<'_>, draft: smtp::Draft) -> Cmd<()> {
     if state.is_demo() {
         return Err("Not available in the demo mailbox.".into());
     }
-    let state = state.inner().clone();
-    fail(
-        async {
-            let account = state
-                .with_db(|c| store::account(c, draft.account_id))?
-                .ok_or_else(|| anyhow!("pick an account to send from"))?;
-            let sender = account.clone();
-            let outgoing = draft.clone();
-            let message = blocking(move || {
-                let gpg = Gpg::default();
-                let protection = gpg.protection(&sender.email, &outgoing)?;
-                smtp::build_protected(&sender, &outgoing, &gpg, &protection)
-            })
-            .await?;
-            let raw = message.formatted();
-            let login = accounts::login_for(&state, &account).await?;
-            smtp::send(&account, &login, message).await?;
+    fail(outbox::add(state.inner(), draft).await.map(drop))
+}
 
-            // Gmail files sent mail by itself; everyone else needs a copy uploaded.
-            let is_gmail = matches!(
-                crate::render::sanitize::host_tail(&account.imap_host).as_str(),
-                "gmail.com" | "googlemail.com"
-            );
-            if !is_gmail
-                && state
-                    .with_db(|c| store::folder_by_role(c, account.id, "sent"))?
-                    .is_some()
-            {
-                ops::enqueue(&state, account.id, &ops::append_op("sent", &raw))?;
-            }
-            if let Some(id) = &draft.draft_id {
-                drafts::discard(&state, account.id, id)
-                    .map_err(|e| log::warn!("removing the sent draft: {e:#}"))
-                    .ok();
-            }
-            if let Some(id) = draft.reply_to_id {
-                actions::set_flag(&state, &[id], "answered", true).ok();
-            }
-            state.poke(account.id);
-            state.emit(crate::state::Event::Sent);
-            Ok(())
+#[tauri::command]
+pub fn list_outbox(state: Shared) -> Cmd<Vec<db::outbox::Outgoing>> {
+    fail(state.with_db(db::outbox::list))
+}
+
+#[tauri::command]
+pub fn send_now(state: Shared, id: i64) -> Cmd<()> {
+    fail(outbox::send_now(&state, id))
+}
+
+#[derive(Serialize)]
+pub struct Withdrawn {
+    draft: smtp::Draft,
+    files_lost: bool,
+}
+
+#[tauri::command]
+pub async fn withdraw_message(state: Shared<'_>, id: i64) -> Cmd<Withdrawn> {
+    let (mut draft, letter) = fail(outbox::withdraw(state.inner(), id).await)?;
+    let exists = |path: &String| std::path::Path::new(path).is_file();
+    let mut files_lost = !draft.attachments.iter().all(exists);
+    if files_lost {
+        // The files of a reopened draft were temporary, but the message has a copy.
+        let copies = parse::parse(&letter.raw)
+            .filter(|_| !draft.encrypt)
+            .and_then(|msg| extract_attachments(&state, &msg).ok());
+        files_lost = copies.is_none();
+        match copies {
+            Some(files) => draft.attachments = files,
+            None => draft.attachments.retain(exists),
         }
-        .await,
-    )
+    }
+    Ok(Withdrawn { draft, files_lost })
 }
 
 #[tauri::command]
@@ -940,7 +966,7 @@ pub fn get_stats(state: Shared) -> Cmd<Stats> {
         let one = |sql: &str| -> Result<i64> { Ok(c.query_row(sql, [], |r| r.get::<_, Option<i64>>(0))?.unwrap_or(0)) };
         let since = |role_filter: &str, seconds: i64| -> Result<i64> {
             Ok(c.query_row(
-                &format!("SELECT count(*) FROM messages m JOIN folders f ON f.id = m.folder_id WHERE {role_filter} AND m.date >= ?1"),
+                &format!("SELECT count(*) FROM visible_messages m JOIN folders f ON f.id = m.folder_id WHERE {role_filter} AND m.date >= ?1"),
                 [db::now() - seconds],
                 |r| r.get(0),
             )?)
@@ -956,24 +982,24 @@ pub fn get_stats(state: Shared) -> Cmd<Stats> {
             });
         }
         let mut stmt = c.prepare(&format!(
-            "SELECT m.from_addr, max(m.from_name), count(*) AS n FROM messages m JOIN folders f ON f.id = m.folder_id
+            "SELECT m.from_addr, max(m.from_name), count(*) AS n FROM visible_messages m JOIN folders f ON f.id = m.folder_id
              WHERE {RECEIVED} AND m.date >= ?1 AND m.from_addr != '' GROUP BY m.from_addr ORDER BY n DESC LIMIT 8"
         ))?;
         let top_senders = stmt.query_map([db::now() - 30 * DAY], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
         let mut stmt = c.prepare(&format!(
-            "SELECT coalesce(m.auth_verdict, 'not checked'), count(*) FROM messages m JOIN folders f ON f.id = m.folder_id
+            "SELECT coalesce(m.auth_verdict, 'not checked'), count(*) FROM visible_messages m JOIN folders f ON f.id = m.folder_id
              WHERE {RECEIVED} GROUP BY 1 ORDER BY 2 DESC"
         ))?;
         let verdicts = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
         let mut stmt = c.prepare(
-            "SELECT a.email, (SELECT count(*) FROM messages m WHERE m.account_id = a.id) FROM accounts a ORDER BY a.id",
+            "SELECT a.email, (SELECT count(*) FROM visible_messages m WHERE m.account_id = a.id) FROM accounts a ORDER BY a.id",
         )?;
         let accounts = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
 
         Ok(Stats {
             version: env!("CARGO_PKG_VERSION"),
             disk_bytes: disk_bytes(&state),
-            messages: one("SELECT count(*) FROM messages")?,
+            messages: one("SELECT count(*) FROM visible_messages")?,
             unread: store::unread_count(c)?,
             downloaded: one("SELECT count(*) FROM bodies")?,
             mail_bytes: one("SELECT sum(length(raw)) FROM bodies")?,

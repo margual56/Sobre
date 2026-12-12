@@ -4,18 +4,18 @@ use std::{
 };
 
 use anyhow::{anyhow, bail, Context, Result};
-use async_imap::types::{Flag, NameAttribute};
+use async_imap::types::{Flag, Mailbox, NameAttribute};
 use futures::TryStreamExt;
 use tokio::net::TcpStream;
 use tokio_rustls::{
-    client::TlsStream,
     rustls::{pki_types::ServerName, ClientConfig, RootCertStore},
     TlsConnector,
 };
 
-use crate::accounts::{oauth, Login};
+use super::wire::{self, Idling, Impatient, Wire};
+use crate::accounts::{oauth, Login, SignInRejected};
 
-pub type Session = async_imap::Session<TlsStream<TcpStream>>;
+pub type Session = async_imap::Session<Box<dyn Wire>>;
 
 pub fn tls_config() -> Arc<ClientConfig> {
     static CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
@@ -45,10 +45,26 @@ impl async_imap::Authenticator for XOAuth2 {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("sign-in to {host} failed: {reason}")]
-pub struct SignInRejected {
-    host: String,
-    reason: String,
+pub enum Failure {
+    /// Trying again would not help.
+    #[error("{0}")]
+    Refused(String),
+    #[error("{0}")]
+    Temporary(String),
+    /// The connection is no longer usable.
+    #[error(transparent)]
+    Lost(async_imap::error::Error),
+}
+
+impl From<async_imap::error::Error> for Failure {
+    fn from(error: async_imap::error::Error) -> Self {
+        use async_imap::error::Error::{Bad, No};
+        match error {
+            No(why) | Bad(why) if is_temporary(&why) => Failure::Temporary(refusal(&why)),
+            No(why) | Bad(why) => Failure::Refused(refusal(&why)),
+            error => Failure::Lost(error),
+        }
+    }
 }
 
 pub struct Conn {
@@ -57,21 +73,45 @@ pub struct Conn {
     pub can_idle: bool,
     pub is_gmail: bool,
     pub can_send_literals: bool,
+    pub idling: Idling,
+    pub synced_inbox: Option<InboxSize>,
 }
 
-pub async fn connect(host: &str, port: u16, user: &str, login: &Login) -> Result<Conn> {
+pub type InboxSize = (u32, Option<u32>);
+
+pub fn renumbered(known: Option<i64>, mailbox: &Mailbox) -> bool {
+    known.is_some() && known != mailbox.uid_validity.map(i64::from)
+}
+
+pub fn size(mailbox: &Mailbox) -> InboxSize {
+    (mailbox.exists, mailbox.uid_next)
+}
+
+async fn open(host: &str, port: u16, idling: Idling) -> Result<Box<dyn Wire>> {
     let tcp = tokio::time::timeout(Duration::from_secs(20), TcpStream::connect((host, port)))
         .await
         .map_err(|_| anyhow!("timed out connecting to {host}"))?
         .with_context(|| format!("connecting to {host}:{port}"))?;
     tcp.set_nodelay(true).ok();
+    wire::watch_for_death(&tcp)
+        .map_err(|e| log::warn!("setting up keepalive: {e}"))
+        .ok();
+    let tcp = Impatient::new(tcp, idling);
+    #[cfg(test)]
+    if host == super::fake_server::HOST {
+        return Ok(Box::new(tcp));
+    }
     let name = ServerName::try_from(host.to_string()).context("invalid server name")?;
     let tls = TlsConnector::from(tls_config())
         .connect(name, tcp)
         .await
         .context("TLS handshake failed")?;
+    Ok(Box::new(tls))
+}
 
-    let mut client = async_imap::Client::new(tls);
+pub async fn connect(host: &str, port: u16, user: &str, login: &Login) -> Result<Conn> {
+    let idling = Idling::default();
+    let mut client = async_imap::Client::new(open(host, port, idling.clone()).await?);
     client
         .read_response()
         .await
@@ -85,12 +125,15 @@ pub async fn connect(host: &str, port: u16, user: &str, login: &Login) -> Result
             .await
             .map_err(|(e, _)| e),
     }
-    .map_err(|e| match e {
-        async_imap::error::Error::No(_) => anyhow!(SignInRejected {
-            host: host.to_string(),
-            reason: e.to_string(),
-        }),
-        e => anyhow!("sign-in to {host} failed: {e}"),
+    .map_err(|e| {
+        let answered_no = matches!(e, async_imap::error::Error::No(_));
+        match Failure::from(e) {
+            Failure::Refused(reason) if answered_no => anyhow!(SignInRejected {
+                host: host.to_string(),
+                reason,
+            }),
+            e => anyhow!("sign-in to {host} failed: {e}"),
+        }
     })?;
 
     let caps = session.capabilities().await?;
@@ -100,7 +143,25 @@ pub async fn connect(host: &str, port: u16, user: &str, login: &Login) -> Result
         is_gmail: caps.has_str("X-GM-EXT-1"),
         can_send_literals: caps.has_str("LITERAL+") || caps.has_str("LITERAL-"),
         session,
+        idling,
+        synced_inbox: None,
     })
+}
+
+/// async-imap reports refusals as `code: None, info: Some("text")`.
+fn refusal(reported: &str) -> String {
+    let quoted = reported
+        .split_once("info: Some(")
+        .and_then(|(_, rest)| rest.strip_suffix(')'));
+    quoted
+        .and_then(|text| serde_json::from_str(text).ok())
+        .unwrap_or_else(|| reported.to_string())
+}
+
+fn is_temporary(refusal: &str) -> bool {
+    ["UNAVAILABLE", "INUSE", "LIMIT", "Too many"]
+        .iter()
+        .any(|sign| refusal.contains(sign))
 }
 
 fn role_from_name(name: &str) -> &'static str {
@@ -246,7 +307,7 @@ pub fn read_flags<'a>(flags: impl Iterator<Item = Flag<'a>>) -> Flags {
     out
 }
 
-pub async fn move_uids(conn: &mut Conn, uids: &[u32], target: &str) -> Result<()> {
+pub async fn move_uids(conn: &mut Conn, uids: &[u32], target: &str) -> Result<(), Failure> {
     // async-imap already quotes the folder name.
     let set = uid_set(uids);
     if conn.can_move {
@@ -258,7 +319,7 @@ pub async fn move_uids(conn: &mut Conn, uids: &[u32], target: &str) -> Result<()
     Ok(())
 }
 
-pub async fn delete_uids(conn: &mut Conn, uids: &[u32]) -> Result<()> {
+pub async fn delete_uids(conn: &mut Conn, uids: &[u32]) -> Result<(), Failure> {
     let set = uid_set(uids);
     conn.session
         .uid_store(&set, "+FLAGS.SILENT (\\Deleted)")
@@ -284,6 +345,28 @@ mod tests {
         assert_eq!(role_from_name("[Gmail]/Spam"), "junk");
         assert_eq!(role_from_name("Deleted Items"), "trash");
         assert_eq!(role_from_name("Projects/2026"), "other");
+    }
+
+    #[test]
+    fn refusals_are_readable() {
+        let reported = format!(
+            "code: {:?}, info: {:?}",
+            None::<()>,
+            Some("say \"no\" (Failure)")
+        );
+        assert_eq!(refusal(&reported), "say \"no\" (Failure)");
+        assert_eq!(refusal("no trash folder"), "no trash folder");
+    }
+
+    #[test]
+    fn busy_servers_are_not_wrong_passwords() {
+        assert!(is_temporary(
+            "[ALERT] Too many simultaneous connections. (Failure)"
+        ));
+        assert!(is_temporary("[UNAVAILABLE] Temporary System Error"));
+        assert!(!is_temporary(
+            "[AUTHENTICATIONFAILED] Invalid credentials (Failure)"
+        ));
     }
 
     #[test]
