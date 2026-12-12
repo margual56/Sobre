@@ -24,6 +24,12 @@ export interface ComposeInit {
 
 const PAGE = 200;
 
+export interface Toast {
+  id: number;
+  text: string;
+  undo?: () => Promise<unknown>;
+}
+
 export const app = $state({
   stage: "loading" as Stage,
   keyMode: null as KeyMode | null,
@@ -48,7 +54,7 @@ export const app = $state({
   troubles: {} as Record<number, string>,
   stuck: [] as StuckChange[],
   outbox: [] as Outgoing[],
-  toast: null as null | { text: string; undo?: () => Promise<unknown> },
+  toasts: [] as Toast[],
   compose: null as ComposeInit | null,
   dialog: null as null | "settings" | "account" | "stats",
   link: null as string | null,
@@ -95,23 +101,32 @@ if (systemDark) {
   systemDark.addEventListener("change", () => applyTheme(app.theme));
 }
 
-let toastTimer: ReturnType<typeof setTimeout> | undefined;
+let nextToast = 0;
 
 const TOAST_MS = 5000;
 // The backend waits a little longer than this before it acts.
 const UNDO_MS = 9000;
 
 export function toast(text: string, undo?: () => Promise<unknown>) {
-  app.toast = { text, undo };
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => (app.toast = null), undo ? UNDO_MS : TOAST_MS);
+  const id = nextToast++;
+  app.toasts.push({ id, text, undo });
+  setTimeout(() => dropToast(id), undo ? UNDO_MS : TOAST_MS);
+}
+
+const dropToast = (id: number) => (app.toasts = app.toasts.filter((t) => t.id !== id));
+
+/** The last message, and the last one that can be undone. */
+export function shownToasts(): Toast[] {
+  const undoable = app.toasts.findLast((t) => t.undo);
+  const plain = app.toasts.findLast((t) => !t.undo);
+  return [undoable, plain].filter((t) => t !== undefined);
 }
 
 export function undoLast() {
-  const undo = app.toast?.undo;
-  if (!undo) return;
-  app.toast = null;
-  void attempt(undo);
+  const last = app.toasts.findLast((t) => t.undo);
+  if (!last?.undo) return;
+  dropToast(last.id);
+  void attempt(last.undo);
 }
 
 export async function attempt<T>(work: () => Promise<T>): Promise<T | undefined> {
@@ -522,12 +537,14 @@ export async function startListening() {
         app.compose = null;
         app.dialog = null;
         app.sync = {};
+        app.toasts = [];
         app.filter = { accountId: null, role: "inbox", folderId: null, search: "" };
         resetSearch();
         void refreshStatus();
         break;
       case "locked":
         app.stage = "locked";
+        app.toasts = [];
         app.messages = [];
         app.detail = null;
         app.selectedId = null;

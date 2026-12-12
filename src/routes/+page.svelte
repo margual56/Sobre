@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { actions, app, extendPick, openFromOutside, pickAll, refreshStatus, startCompose, startListening, step, toast, undoLast } from "$lib/app.svelte";
+  import { actions, app, extendPick, openFromOutside, pickAll, refreshStatus, shownToasts, startCompose, startListening, step, toast, undoLast } from "$lib/app.svelte";
   import { api } from "$lib/api";
   import { errorText } from "$lib/format";
   import Unfinished from "$lib/components/Unfinished.svelte";
@@ -111,12 +111,14 @@
 {#if app.stage !== "loading"}<TrayWarning />{/if}
 {#if app.stage === "ready"}<UpdatePopup />{/if}
 
-{#if app.toast}
-  <div class="toast selectable" role="status">
-    {app.toast.text}
-    {#if app.toast.undo}<button title="Undo (z)" onclick={undoLast}>Undo</button>{/if}
-  </div>
-{/if}
+<div class="toasts">
+  {#each shownToasts() as toast (toast.id)}
+    <div class="toast selectable" role="status">
+      {toast.text}
+      {#if toast.undo}<button title="Undo (z)" onclick={undoLast}>Undo</button>{/if}
+    </div>
+  {/each}
+</div>
 
 <style>
   .center { height: 100vh; display: grid; place-items: center; }
@@ -127,8 +129,11 @@
   .divider { width: 5px; margin: 0 -2px; cursor: col-resize; z-index: 1; border-left: 1px solid var(--line); margin-left: 0; }
   .divider:hover, .dragging .divider { background: var(--accent-soft); }
   .dragging :global(iframe) { pointer-events: none; }
-  .toast {
+  .toasts {
     position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%); z-index: 50; max-width: min(640px, 90vw);
+    display: flex; flex-direction: column; align-items: center; gap: 8px;
+  }
+  .toast {
     background: var(--text); color: var(--bg); padding: 9px 16px; border-radius: 9px; box-shadow: var(--shadow); font-size: 13.5px;
   }
   .toast button { border: 0; background: none; color: inherit; font-weight: 650; text-decoration: underline; margin-left: 8px; padding: 0 4px; }
