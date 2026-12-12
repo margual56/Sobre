@@ -279,6 +279,7 @@ async fn full_pass(
 }
 
 struct Arrival {
+    id: i64,
     uid: u32,
     from: String,
     subject: String,
@@ -335,13 +336,17 @@ async fn fetch_headers(
                     received: f.internal_date().map_or(envelope.date, |d| d.timestamp()),
                     envelope: &envelope,
                 };
-                if store::insert_message(c, &new)?.is_some() && !flags.seen {
+                let Some(id) = store::insert_message(c, &new)? else {
+                    continue;
+                };
+                if !flags.seen {
                     let from = if envelope.from.name.is_empty() {
                         envelope.from.addr.clone()
                     } else {
                         envelope.from.name.clone()
                     };
                     arrived.push(Arrival {
+                        id,
                         uid,
                         from,
                         subject: envelope.subject.clone(),
@@ -446,6 +451,7 @@ async fn sync_folder(
                 account_id: account.id,
                 from: newest.from.clone(),
                 subject: newest.subject.clone(),
+                message_id: newest.id,
                 count: arrived.len(),
             });
         }

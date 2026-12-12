@@ -26,7 +26,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri-plugin-single-instance = "2.5.2"
 tauri-plugin-autostart = "2.7.0"
-tauri-plugin-notification = "2.5.1"
 tauri-plugin-dialog = "2.8.1"
 tokio = { version = "1.53.2", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "rt"] }
 rusqlite = { version = "0.40.2", features = ["bundled-sqlcipher-vendored-openssl"] }
@@ -54,10 +53,11 @@ reqwest = { version = "0.13.5", default-features = false, features = ["rustls", 
 sha2 = "0.11.0"
 rustls = "0.23.45"
 socket2 = { version = "0.6.5", features = ["all"] }
+zbus = { version = "5", default-features = false, features = ["async-io"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
-zbus = { version = "5", default-features = false, features = ["async-io"] }
+gtk = "0.18"
 webkit2gtk = { version = "2", features = ["v2_34"] }
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration

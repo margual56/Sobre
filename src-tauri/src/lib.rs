@@ -8,13 +8,13 @@ pub mod install;
 pub mod mail;
 pub mod memory;
 pub mod net;
+pub mod notify;
 pub mod pgp;
 pub mod private_file;
 pub mod render;
 pub mod state;
 pub mod trust;
 pub mod update;
-#[cfg(target_os = "linux")]
 pub mod wake;
 pub mod window;
 
@@ -26,7 +26,6 @@ use tauri::{
     tray::TrayIconBuilder,
     AppHandle, Emitter, Manager, RunEvent, Wry,
 };
-use tauri_plugin_notification::NotificationExt as _;
 
 use db::key::{KeyConfig, KeyMode};
 use state::{AppState, Event};
@@ -183,6 +182,7 @@ fn on_event(app: &AppHandle, state: &AppState, event: Event) {
             from,
             subject,
             count,
+            message_id,
             ..
         } => {
             let enabled = state
@@ -197,7 +197,7 @@ fn on_event(app: &AppHandle, state: &AppState, event: Event) {
                 } else {
                     from.clone()
                 };
-                notify(app, &title, subject);
+                notify::show(app, title, subject.clone(), Some(*message_id));
             }
         }
         Event::Trouble {
@@ -207,10 +207,11 @@ fn on_event(app: &AppHandle, state: &AppState, event: Event) {
         } => {
             let account = state.with_db(|c| db::store::account(c, *account_id));
             if let Ok(Some(account)) = account {
-                notify(
+                notify::show(
                     app,
-                    &format!("Cannot sign in to {}", account.email),
-                    &format!("New mail will not arrive until this is fixed. {problem}"),
+                    format!("Cannot sign in to {}", account.email),
+                    format!("New mail will not arrive until this is fixed. {problem}"),
+                    None,
                 );
             }
         }
@@ -231,15 +232,6 @@ fn on_event(app: &AppHandle, state: &AppState, event: Event) {
             .ok();
     }
     app.emit("backend", &event).ok();
-}
-
-fn notify(app: &AppHandle, title: &str, body: &str) {
-    app.notification()
-        .builder()
-        .title(title)
-        .body(body)
-        .show()
-        .ok();
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -276,7 +268,6 @@ pub fn run() {
         }))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec!["--minimized"]),
@@ -390,15 +381,12 @@ pub fn run() {
                 }
             }
 
-            #[cfg(target_os = "linux")]
-            {
-                let state = state.clone();
-                tauri::async_runtime::spawn(async move {
-                    if let Err(e) = wake::watch(state).await {
-                        log::warn!("cannot tell when the computer wakes up: {e:#}");
-                    }
-                });
-            }
+            let woken = state.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Err(e) = wake::watch(woken).await {
+                    log::warn!("cannot tell when the computer wakes up: {e:#}");
+                }
+            });
 
             let tray_problem = if !tray_available() {
                 Some("missing-library".to_string())

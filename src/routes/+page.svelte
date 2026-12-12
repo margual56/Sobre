@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { actions, app, extendPick, pickAll, refreshStatus, startCompose, startListening, step, toast, undoLast } from "$lib/app.svelte";
+  import { actions, app, extendPick, openFromOutside, pickAll, refreshStatus, startCompose, startListening, step, toast, undoLast } from "$lib/app.svelte";
   import { api } from "$lib/api";
   import { errorText } from "$lib/format";
   import UpdatePopup from "$lib/components/UpdatePopup.svelte";
@@ -23,7 +23,10 @@
     try {
       await startListening();
       await refreshStatus();
-      if (app.stage === "ready" && location.search === "?compose") void startCompose("new");
+      if (app.stage !== "ready") return;
+      const asked = new URLSearchParams(location.search);
+      if (asked.has("compose")) void startCompose("new");
+      if (asked.has("message")) void openFromOutside(Number(asked.get("message")));
     } catch (e) {
       toast(errorText(e));
     }

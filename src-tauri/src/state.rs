@@ -33,6 +33,7 @@ pub enum Event {
         account_id: i64,
         from: String,
         subject: String,
+        message_id: i64,
         count: usize,
     },
     SyncStatus {

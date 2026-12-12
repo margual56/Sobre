@@ -273,6 +273,12 @@ export async function select(id: number | null) {
   app.loadingDetail = false;
 }
 
+export async function openFromOutside(id: number) {
+  app.filter = { accountId: null, role: "inbox", folderId: null, search: "" };
+  await attempt(applyFilter);
+  await select(id);
+}
+
 export const isUnread = (row: MessageRow) => !row.seen || (showsConversations() && row.thread_unread > 0);
 
 export const showsConversations = () => app.grouped && !app.filter.search.trim();
@@ -495,5 +501,6 @@ export async function startListening() {
     }
   });
   await listen<string>("link-clicked", ({ payload }) => (app.link = payload));
+  await listen<number>("open-message", ({ payload }) => app.stage === "ready" && openFromOutside(payload));
   await listen("compose", () => app.stage === "ready" && startCompose("new"));
 }
