@@ -26,6 +26,8 @@ const OLDER_PAGE: usize = 200;
 const PREFETCH_MAX: u32 = 256 * 1024;
 const HEADER_CHUNK: usize = 100;
 const BODY_CHUNK: usize = 10;
+/// Limits the length of the FETCH command when the UIDs are not consecutive.
+const FLAG_CHUNK: usize = 500;
 
 pub fn start(state: &Arc<AppState>, account_id: i64) {
     // The demo account does not exist anywhere.
@@ -103,6 +105,7 @@ async fn wait(conn: Conn, rx: &mut UnboundedReceiver<SyncCmd>) -> Result<(Conn, 
         session,
         can_move,
         can_idle,
+        is_gmail,
     } = conn;
     let mut idle = session.idle();
     idle.init().await?;
@@ -123,6 +126,7 @@ async fn wait(conn: Conn, rx: &mut UnboundedReceiver<SyncCmd>) -> Result<(Conn, 
             session,
             can_move,
             can_idle,
+            is_gmail,
         },
         wake,
     ))
@@ -144,7 +148,7 @@ async fn session(
     .await?;
 
     status(state, account.id, "syncing", "");
-    let folders = imap::list_folders(&mut conn.session).await?;
+    let folders = imap::list_folders(&mut conn).await?;
     state.with_db(|c| store::sync_folders(c, account.id, &folders))?;
     ops::run_pending(state, account, &mut conn).await?;
     full_pass(state, account, &mut conn, false).await?;
@@ -294,10 +298,11 @@ async fn sync_folder(
         state.with_db(|c| store::set_uidvalidity(c, folder.id, v))?;
     }
 
+    let query = imap::listing_query(conn.is_gmail, &folder.role);
     let server: HashSet<u32> = if mailbox.exists == 0 {
         HashSet::new()
     } else {
-        conn.session.uid_search("ALL").await?
+        conn.session.uid_search(query).await?
     };
     let local = state.with_db(|c| store::local_uids(c, folder.id))?;
     let gone: Vec<i64> = local
@@ -308,32 +313,43 @@ async fn sync_folder(
     let mut changed = !gone.is_empty();
     state.with_db(|c| store::delete_messages(c, &gone))?;
 
-    let kept: Vec<u32> = local
+    let held: HashSet<u32> = local
         .iter()
         .map(|(_, uid)| *uid)
         .filter(|uid| server.contains(uid))
         .collect();
-    let newest_local = kept.iter().max().copied();
-    let mut wanted: Vec<u32> = match newest_local {
-        Some(max) => server.iter().copied().filter(|uid| *uid > max).collect(),
-        None => server.iter().copied().collect(),
+    let first_sync = held.is_empty();
+    // Usually only newer messages are missing. A message archived on Gmail keeps
+    // its old UID in "All Mail", so there we also look between the ones we have.
+    // "Load older" fetches anything before the oldest.
+    let floor = if query == "ALL" {
+        held.iter().max()
+    } else {
+        held.iter().min()
     };
+    let mut wanted: Vec<u32> = server
+        .iter()
+        .filter(|uid| Some(*uid) > floor && !held.contains(uid))
+        .copied()
+        .collect();
     wanted.sort_unstable_by(|a, b| b.cmp(a));
-    if newest_local.is_none() {
+    if first_sync {
         wanted.truncate(INITIAL_WINDOW);
     }
 
-    let first_sync = newest_local.is_none();
     let mut arrived = Vec::new();
     if !wanted.is_empty() {
         arrived = fetch_headers(state, account, conn, folder, &wanted).await?;
         changed = true;
     }
 
-    if let (Some(min), Some(max)) = (kept.iter().min(), kept.iter().max()) {
+    // A min:max range would cover most of "All Mail" for a Gmail archive.
+    let mut held: Vec<u32> = held.into_iter().collect();
+    held.sort_unstable();
+    for chunk in held.chunks(FLAG_CHUNK) {
         let fetched: Vec<_> = conn
             .session
-            .uid_fetch(format!("{min}:{max}"), "(UID FLAGS)")
+            .uid_fetch(imap::uid_set(chunk), "(UID FLAGS)")
             .await?
             .try_collect()
             .await?;
@@ -385,7 +401,8 @@ async fn load_older(
     if mailbox.exists == 0 {
         return Ok(());
     }
-    let server = conn.session.uid_search("ALL").await?;
+    let query = imap::listing_query(conn.is_gmail, &folder.role);
+    let server = conn.session.uid_search(query).await?;
     let local = state.with_db(|c| store::local_uids(c, folder.id))?;
     let oldest = local.iter().map(|(_, uid)| *uid).min().unwrap_or(u32::MAX);
     let mut older: Vec<u32> = server.into_iter().filter(|uid| *uid < oldest).collect();

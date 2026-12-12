@@ -49,6 +49,8 @@ pub struct Conn {
     pub session: Session,
     pub can_move: bool,
     pub can_idle: bool,
+    /// On Gmail, folders are labels on messages that all live in "All Mail".
+    pub is_gmail: bool,
 }
 
 pub async fn connect(host: &str, port: u16, user: &str, login: &Login) -> Result<Conn> {
@@ -83,6 +85,7 @@ pub async fn connect(host: &str, port: u16, user: &str, login: &Login) -> Result
     Ok(Conn {
         can_move: caps.has_str("MOVE"),
         can_idle: caps.has_str("IDLE"),
+        is_gmail: caps.has_str("X-GM-EXT-1"),
         session,
     })
 }
@@ -108,9 +111,23 @@ fn role_from_name(name: &str) -> &'static str {
     }
 }
 
+/// IMAP search that lists a folder's messages.
+///
+/// Gmail has no archive folder. A message counts as archived when "All Mail" is
+/// the only place it is in, so the rest of "All Mail" is filtered out.
+pub fn listing_query(is_gmail: bool, role: &str) -> &'static str {
+    if is_gmail && role == "archive" {
+        "X-GM-RAW \"-in:inbox -in:sent -in:drafts -in:chats has:nouserlabels\""
+    } else {
+        "ALL"
+    }
+}
+
 /// List selectable folders as (name, role).
-pub async fn list_folders(session: &mut Session) -> Result<Vec<(String, String)>> {
-    let names: Vec<_> = session
+pub async fn list_folders(conn: &mut Conn) -> Result<Vec<(String, String)>> {
+    let is_gmail = conn.is_gmail;
+    let names: Vec<_> = conn
+        .session
         .list(Some(""), Some("*"))
         .await?
         .try_collect()
@@ -122,7 +139,9 @@ pub async fn list_folders(session: &mut Session) -> Result<Vec<(String, String)>
         for attr in name.attributes() {
             match attr {
                 NameAttribute::NoSelect => skip = true,
-                // Gmail's virtual views would duplicate every message.
+                // Gmail archives by moving to "All Mail". See `listing_query`.
+                NameAttribute::All if is_gmail => role = Some("archive"),
+                // Virtual views would duplicate every message.
                 NameAttribute::All | NameAttribute::Flagged => skip = true,
                 NameAttribute::Sent => role = Some("sent"),
                 NameAttribute::Drafts => role = Some("drafts"),
@@ -144,7 +163,11 @@ pub async fn list_folders(session: &mut Session) -> Result<Vec<(String, String)>
         let role = if name.name().eq_ignore_ascii_case("INBOX") {
             "inbox"
         } else {
-            role.unwrap_or_else(|| role_from_name(name.name()))
+            role.unwrap_or_else(|| match role_from_name(name.name()) {
+                // A Gmail label called "Archive" is an ordinary folder.
+                "archive" if is_gmail => "other",
+                role => role,
+            })
         };
         out.push((name.name().to_string(), role.to_string()));
     }
@@ -161,9 +184,16 @@ pub async fn list_folders(session: &mut Session) -> Result<Vec<(String, String)>
     Ok(out)
 }
 
+/// Format `uids` as an IMAP set, using ranges for consecutive numbers.
 pub fn uid_set(uids: &[u32]) -> String {
-    uids.iter()
-        .map(u32::to_string)
+    let mut uids = uids.to_vec();
+    uids.sort_unstable();
+    uids.dedup();
+    uids.chunk_by(|a, b| a + 1 == *b)
+        .map(|run| match run {
+            [only] => only.to_string(),
+            _ => format!("{}:{}", run[0], run[run.len() - 1]),
+        })
         .collect::<Vec<_>>()
         .join(",")
 }
@@ -193,6 +223,7 @@ pub fn read_flags<'a>(flags: impl Iterator<Item = Flag<'a>>) -> Flags {
 
 /// Move messages, falling back to copy + delete on servers without MOVE.
 pub async fn move_uids(conn: &mut Conn, uids: &[u32], target: &str) -> Result<()> {
+    // async-imap already quotes the folder name.
     let set = uid_set(uids);
     if conn.can_move {
         conn.session.uid_mv(&set, target).await?;
@@ -231,9 +262,17 @@ mod tests {
         assert_eq!(role_from_name("Projects/2026"), "other");
     }
 
-    // async-imap already quotes the folder name.
     #[test]
     fn uid_sets() {
         assert_eq!(uid_set(&[3, 5, 9]), "3,5,9");
+        assert_eq!(uid_set(&[12, 3, 2, 1, 11, 7]), "1:3,7,11:12");
+        assert_eq!(uid_set(&[]), "");
+    }
+
+    #[test]
+    fn only_the_gmail_archive_is_filtered() {
+        assert!(listing_query(true, "archive").starts_with("X-GM-RAW"));
+        assert_eq!(listing_query(true, "inbox"), "ALL");
+        assert_eq!(listing_query(false, "archive"), "ALL");
     }
 }
