@@ -425,12 +425,12 @@ fn run(
             Some(String::new())
         }
         "MOVE" => {
-            let (moved, kept) = std::mem::take(&mut mailbox.messages)
+            let (moved, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut mailbox.messages)
                 .into_iter()
                 .partition(|m| in_set(set, m.uid));
             mailbox.messages = kept;
             let target = contents.mailbox(unquote(rest));
-            for m in Vec::<Message>::from(moved) {
+            for m in moved {
                 target.store(m.raw, m.received, m.flags);
             }
             Some(String::new())

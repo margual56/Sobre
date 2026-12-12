@@ -859,4 +859,158 @@ mod tests {
         client.until("the all-clear", || !troubled()).await;
         assert!(client.saw(|e| matches!(e, Event::Trouble { problem: None, .. })));
     }
+
+    const DAY: i64 = 86_400;
+
+    #[tokio::test]
+    async fn only_recent_mail_is_kept_and_search_finds_the_rest() {
+        let server = FakeServer::start().await;
+        for (subject, days) in [("recent", 1), ("jamón", 100), ("ancient", 400)] {
+            let received = db::now() - days * DAY;
+            server
+                .contents()
+                .mailbox("INBOX")
+                .deliver(subject, received);
+        }
+        server
+            .contents()
+            .mailbox("Drafts")
+            .deliver("old draft", db::now() - 400 * DAY);
+        let client = Client::new(&server);
+        client.sync().await;
+        assert_eq!(client.subjects("inbox"), ["recent"]);
+        assert_eq!(client.subjects("drafts"), ["old draft"]);
+
+        let find = async |text: &str| {
+            let found = search(&client.state, None, None, text).await.unwrap();
+            assert!(found.failed.is_empty());
+            found.ids.len()
+        };
+        assert_eq!(find("ancient").await, 1);
+        assert_eq!(find("jamón").await, 1);
+        assert_eq!(find("\"quoted\" nonsense").await, 0);
+        assert_eq!(find("text of").await, 4);
+        assert_eq!(client.subjects("inbox"), ["recent"]);
+    }
+
+    #[tokio::test]
+    async fn changes_made_elsewhere_show_up() {
+        let server = FakeServer::start().await;
+        for subject in ["deleted", "read", "untouched"] {
+            server.deliver(subject);
+        }
+        let client = Client::new(&server);
+        client.sync().await;
+        let ids = || -> Vec<i64> { client.list("inbox").iter().map(|m| m.id).collect() };
+        let before = ids();
+
+        {
+            let mut contents = server.contents();
+            let messages = &mut contents.mailbox("INBOX").messages;
+            messages.remove(0);
+            messages[0].flags.push("\\Seen".into());
+        }
+        client.state.poke(client.account.id);
+        client
+            .until("the deletion", || client.list("inbox").len() == 2)
+            .await;
+        client
+            .until("the flag", || {
+                client
+                    .list("inbox")
+                    .iter()
+                    .any(|m| m.subject == "read" && m.seen)
+            })
+            .await;
+        assert_eq!(ids(), before[..2]);
+    }
+
+    #[tokio::test]
+    async fn actions_here_reach_the_server() {
+        let server = FakeServer::start().await;
+        server.deliver("hello");
+        let client = Client::new(&server);
+        client.sync().await;
+        let id = client.list("inbox")[0].id;
+        crate::actions::set_flag(&client.state, &[id], "flagged", true).unwrap();
+        crate::actions::move_messages(&client.state, &[id], "archive").unwrap();
+        client
+            .until("the move", || client.subjects("archive") == ["hello"])
+            .await;
+        assert!(client.list("archive")[0].flagged);
+        assert!(server.contents().mailbox("INBOX").messages.is_empty());
+
+        let id = client.list("archive")[0].id;
+        crate::actions::move_messages(&client.state, &[id], "trash").unwrap();
+        client
+            .until("the deletion", || client.subjects("trash") == ["hello"])
+            .await;
+        let id = client.list("trash")[0].id;
+        crate::actions::move_messages(&client.state, &[id], "trash").unwrap();
+        client
+            .until("the purge", || {
+                server.contents().mailbox("Trash").messages.is_empty()
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_renumbered_folder_is_fetched_again() {
+        let server = FakeServer::start().await;
+        for subject in ["one", "two", "three"] {
+            server.deliver(subject);
+        }
+        let client = Client::new(&server);
+        client.sync().await;
+        server.contents().mailbox("INBOX").renumber();
+        client.state.poke(client.account.id);
+        let matches = || {
+            let local = client.list("inbox");
+            let contents = &mut server.contents();
+            let remote = contents.mailbox("INBOX");
+            local.len() == 3
+                && local.iter().all(|m| {
+                    let i = remote.messages.iter().position(|r| r.uid == m.uid);
+                    i.is_some_and(|i| remote.subjects()[i] == m.subject)
+                })
+        };
+        client.until("the new numbers", matches).await;
+    }
+
+    #[tokio::test]
+    async fn drafts_are_uploaded_once() {
+        let server = FakeServer::start().await;
+        let client = Client::new(&server);
+        client.sync().await;
+        let mut replaces = None;
+        for body in ["first version", "second version"] {
+            let draft = crate::mail::smtp::Draft {
+                account_id: client.account.id,
+                subject: "plan".into(),
+                body: body.into(),
+                ..Default::default()
+            };
+            let raw =
+                crate::mail::smtp::build_draft(&client.account, &draft, &pgp::Gpg::default(), None)
+                    .unwrap()
+                    .formatted();
+            replaces = client
+                .state
+                .with_db(|c| {
+                    crate::mail::drafts::save(c, &client.account, &raw, replaces.as_deref())
+                })
+                .ok();
+            client
+                .state
+                .send_to_syncer(client.account.id, SyncCmd::Flush);
+            client
+                .until("the upload", || {
+                    let mut contents = server.contents();
+                    let messages = &contents.mailbox("Drafts").messages;
+                    messages.len() == 1 && messages[0].raw.contains(body)
+                })
+                .await;
+        }
+        assert_eq!(client.subjects("drafts"), ["plan"]);
+    }
 }
