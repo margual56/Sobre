@@ -410,7 +410,7 @@ pub async fn search(
             .iter()
             .filter(|f| f.account_id == account.id)
             .collect();
-        (!own.is_empty()).then(|| async move {
+        (!own.is_empty()).then_some(async move {
             (
                 account,
                 search_account(state, account, &own, text, turn).await,
