@@ -188,9 +188,8 @@ pub fn clear_folder(conn: &Connection, folder_id: i64) -> Result<()> {
 
 /// Forget what was downloaded for a folder, but keep messages that exist only here.
 pub fn clear_downloaded(conn: &Connection, folder_id: i64) -> Result<()> {
-    let downloaded: Vec<i64> = local_uids(conn, folder_id)?
+    let downloaded: Vec<i64> = downloaded_uids(conn, folder_id)?
         .into_iter()
-        .filter(|(_, uid)| *uid < LOCAL_UID)
         .map(|(id, _)| id)
         .collect();
     delete_messages(conn, &downloaded)
@@ -256,10 +255,17 @@ pub struct MessageRow {
     pub thread_unread: i64,
 }
 
+impl MessageRow {
+    pub fn is_local(&self) -> bool {
+        self.uid >= LOCAL_UID
+    }
+}
+
 const ROW_COLS: &str = "m.id, m.account_id, m.folder_id, f.role, m.uid, m.subject, m.from_name, \
                         m.from_addr, m.date, m.seen, m.flagged, m.answered, m.has_attachments, \
-                        m.preview, m.auth_verdict, coalesce(m.thread, -m.id), \
-                        (SELECT count(DISTINCT coalesce(t.message_id, t.id)) FROM messages t \
+                        m.preview, m.auth_verdict, coalesce(m.thread, -m.id)";
+
+const THREAD_COUNTS: &str = "(SELECT count(DISTINCT coalesce(t.message_id, t.id)) FROM messages t \
                          JOIN folders tf ON tf.id = t.folder_id WHERE t.thread = m.thread \
                          AND (tf.role NOT IN ('junk', 'trash', 'drafts') OR tf.id = m.folder_id)), \
                         (SELECT count(*) FROM messages t WHERE t.thread = m.thread \
@@ -320,7 +326,7 @@ pub fn list_messages(conn: &Connection, q: &ListQuery) -> Result<Vec<MessageRow>
     let limit = q.limit.unwrap_or(200).min(1000);
     let fts = q.search.as_deref().and_then(fts_query);
     let sql = format!(
-        "SELECT {ROW_COLS} FROM messages m JOIN folders f ON f.id = m.folder_id
+        "SELECT {ROW_COLS}, {THREAD_COUNTS} FROM messages m JOIN folders f ON f.id = m.folder_id
          WHERE (?1 IS NULL OR m.account_id = ?1)
            AND (CASE WHEN ?2 IS NOT NULL THEN m.folder_id = ?2
                      WHEN ?5 IS NOT NULL THEN f.role NOT IN ('junk', 'trash')
@@ -353,7 +359,7 @@ pub fn list_messages(conn: &Connection, q: &ListQuery) -> Result<Vec<MessageRow>
 pub fn message(conn: &Connection, id: i64) -> Result<Option<MessageRow>> {
     Ok(conn
         .query_row(
-            &format!("SELECT {ROW_COLS} FROM messages m JOIN folders f ON f.id = m.folder_id WHERE m.id = ?1"),
+            &format!("SELECT {ROW_COLS}, 1, 0 FROM messages m JOIN folders f ON f.id = m.folder_id WHERE m.id = ?1"),
             [id],
             message_row,
         )
@@ -367,7 +373,7 @@ pub fn conversation(conn: &Connection, id: i64) -> Result<Vec<MessageRow>> {
         return Ok(Vec::new());
     };
     let sql = format!(
-        "SELECT {ROW_COLS}, coalesce(m.message_id, m.id) FROM messages m
+        "SELECT {ROW_COLS}, 1, 0, coalesce(m.message_id, m.id) FROM messages m
          JOIN folders f ON f.id = m.folder_id
          WHERE m.id = ?1 OR (m.thread = ?2
            AND (f.role NOT IN ('junk', 'trash', 'drafts') OR m.folder_id = ?3))
@@ -492,10 +498,13 @@ pub fn delete_messages(conn: &Connection, ids: &[i64]) -> Result<()> {
     Ok(())
 }
 
-pub fn local_uids(conn: &Connection, folder_id: i64) -> Result<Vec<(i64, u32)>> {
-    let mut stmt = conn.prepare("SELECT id, uid FROM messages WHERE folder_id = ?1")?;
+pub fn downloaded_uids(conn: &Connection, folder_id: i64) -> Result<Vec<(i64, u32)>> {
+    let mut stmt =
+        conn.prepare("SELECT id, uid FROM messages WHERE folder_id = ?1 AND uid < ?2")?;
     let rows = stmt
-        .query_map([folder_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .query_map(params![folder_id, LOCAL_UID], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?
         .collect::<rusqlite::Result<_>>()?;
     Ok(rows)
 }
@@ -801,6 +810,23 @@ mod tests {
         let mut expected = [first, last, third];
         expected.sort_unstable();
         assert_eq!(here, expected);
+
+        let plan: Vec<String> = conn
+            .prepare(
+                "EXPLAIN QUERY PLAN SELECT m.id FROM messages m WHERE NOT EXISTS (
+                    SELECT 1 FROM messages newer WHERE newer.thread = m.thread
+                       AND newer.folder_id = m.folder_id
+                       AND (newer.date, newer.id) > (m.date, m.id))",
+            )
+            .unwrap()
+            .query_map([], |r| r.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            plan.iter().any(|p| p.contains("messages_by_conversation")),
+            "{plan:?}"
+        );
 
         // Rebuilding from scratch gives the same groups.
         conn.execute_batch("UPDATE messages SET thread = NULL; DELETE FROM threads;")

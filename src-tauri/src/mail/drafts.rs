@@ -212,7 +212,7 @@ mod tests {
         };
         let first = save(&conn, &account, &build(&draft), None).unwrap();
         assert_eq!(listed().len(), 1);
-        assert!(listed()[0].uid >= store::LOCAL_UID);
+        assert!(listed()[0].is_local());
 
         draft.to = vec![
             "Ana Ruiz <ana@example.com>".into(),

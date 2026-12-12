@@ -305,10 +305,10 @@ async fn sync_folder(
     } else {
         conn.session.uid_search(query).await?
     };
-    let local = state.with_db(|c| store::local_uids(c, folder.id))?;
+    let local = state.with_db(|c| store::downloaded_uids(c, folder.id))?;
     let gone: Vec<i64> = local
         .iter()
-        .filter(|(_, uid)| *uid < store::LOCAL_UID && !server.contains(uid))
+        .filter(|(_, uid)| !server.contains(uid))
         .map(|(id, _)| *id)
         .collect();
     let mut changed = !gone.is_empty();
@@ -404,7 +404,7 @@ async fn load_older(
     }
     let query = imap::listing_query(conn.is_gmail, &folder.role);
     let server = conn.session.uid_search(query).await?;
-    let local = state.with_db(|c| store::local_uids(c, folder.id))?;
+    let local = state.with_db(|c| store::downloaded_uids(c, folder.id))?;
     let oldest = local.iter().map(|(_, uid)| *uid).min().unwrap_or(u32::MAX);
     let mut older: Vec<u32> = server.into_iter().filter(|uid| *uid < oldest).collect();
     older.sort_unstable_by(|a, b| b.cmp(a));

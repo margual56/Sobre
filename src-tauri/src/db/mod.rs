@@ -44,7 +44,11 @@ pub fn open(data_dir: &Path, key: &DbKey) -> Result<Connection> {
     conn.execute_batch(SCHEMA).context("creating the schema")?;
     add_column(&conn, "accounts", "signature", "TEXT NOT NULL DEFAULT ''")?;
     add_column(&conn, "messages", "thread", "INTEGER")?;
-    conn.execute_batch("CREATE INDEX IF NOT EXISTS messages_by_thread ON messages (thread)")?;
+    conn.execute_batch(
+        "DROP INDEX IF EXISTS messages_by_thread;
+         CREATE INDEX IF NOT EXISTS messages_by_conversation
+           ON messages (thread, folder_id, date, seen, message_id)",
+    )?;
     threads::assign_missing(&conn)?;
     conn.execute_batch(
         "UPDATE messages SET auth_verdict = NULL, auth_detail = NULL
