@@ -55,6 +55,9 @@ export interface MessageRow {
   has_attachments: boolean;
   preview: string;
   auth_verdict: Verdict | null;
+  thread: number;
+  thread_count: number;
+  thread_unread: number;
 }
 
 export interface Contact {
@@ -106,6 +109,7 @@ export interface ListQuery {
   folder_id: number | null;
   role: string;
   search: string | null;
+  conversations: boolean;
   offset?: number;
   limit?: number;
 }
@@ -132,6 +136,7 @@ export interface Settings {
   auto_junk_failed: boolean;
   autostart: boolean;
   check_updates: boolean;
+  conversations: boolean;
   theme: Theme;
 }
 
@@ -200,6 +205,8 @@ export const api = {
   folders: () => invoke<Folder[]>("list_folders", { accountId: null }),
   messages: (query: ListQuery) => invoke<MessageRow[]>("list_messages", { query }),
   message: (id: number) => invoke<MessageDetail>("get_message", { id }),
+  conversation: (id: number) => invoke<MessageRow[]>("get_conversation", { id }),
+  conversationIds: (id: number) => invoke<number[]>("conversation_ids", { id }),
   quoteText: (id: number) => invoke<string>("quote_text", { id }),
   unsubscribe: (id: number) => invoke<string | null>("unsubscribe", { id }),
   senderIcon: (domain: string, verified: boolean) => invoke<string | null>("sender_icon", { domain, verified }),

@@ -325,6 +325,17 @@ pub fn list_messages(state: Shared, query: ListQuery) -> Cmd<Vec<MessageRow>> {
 }
 
 #[tauri::command]
+pub fn get_conversation(state: Shared, id: i64) -> Cmd<Vec<MessageRow>> {
+    fail(state.with_db(|c| store::conversation(c, id)))
+}
+
+/// The messages that an action on a conversation applies to.
+#[tauri::command]
+pub fn conversation_ids(state: Shared, id: i64) -> Cmd<Vec<i64>> {
+    fail(state.with_db(|c| store::conversation_in_folder(c, id)))
+}
+
+#[tauri::command]
 pub fn unread_count(state: Shared) -> Cmd<i64> {
     fail(state.with_db(store::unread_count))
 }
@@ -861,7 +872,7 @@ pub async fn clear_storage(state: Shared<'_>, what: String) -> Cmd<u64> {
                 match what.as_str() {
                     "images" => c.execute_batch("DELETE FROM image_cache; DELETE FROM icon_cache;")?,
                     // Queued changes stay: they still have to reach the server.
-                    "mail" => c.execute_batch("DELETE FROM messages_fts; DELETE FROM messages; UPDATE folders SET uidvalidity = NULL;")?,
+                    "mail" => c.execute_batch("DELETE FROM messages_fts; DELETE FROM messages; DELETE FROM threads; UPDATE folders SET uidvalidity = NULL;")?,
                     other => bail!("cannot clear {other}"),
                 }
                 // Deleting only marks pages free; this hands them back to the disk.
@@ -891,6 +902,8 @@ pub struct Settings {
     autostart: bool,
     #[serde(default = "yes")]
     check_updates: bool,
+    #[serde(default = "yes")]
+    conversations: bool,
     /// system | light | dark
     #[serde(default = "default_theme")]
     theme: String,
@@ -918,6 +931,7 @@ pub fn get_settings(app: AppHandle, state: Shared) -> Cmd<Settings> {
             auto_junk_failed: on("auto_junk_failed", false)?,
             autostart: app.autolaunch().is_enabled().unwrap_or(false),
             check_updates: on("check_updates", true)?,
+            conversations: on("conversations", true)?,
             theme: db::get_setting(c, "theme")?.unwrap_or_else(default_theme),
         })
     }))
@@ -930,6 +944,7 @@ pub fn set_settings(app: AppHandle, state: Shared, settings: Settings) -> Cmd<()
         db::set_setting(c, "notifications", bit(settings.notifications))?;
         db::set_setting(c, "fetch_icons", bit(settings.fetch_icons))?;
         db::set_setting(c, "check_updates", bit(settings.check_updates))?;
+        db::set_setting(c, "conversations", bit(settings.conversations))?;
         db::set_setting(c, "auto_junk_failed", bit(settings.auto_junk_failed))?;
         let theme = if matches!(settings.theme.as_str(), "light" | "dark") {
             settings.theme.as_str()

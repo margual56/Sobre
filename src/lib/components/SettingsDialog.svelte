@@ -2,7 +2,7 @@
   import { getVersion } from "@tauri-apps/api/app";
   import { ChartColumn, HardDriveDownload, Signature, Trash2, X } from "@lucide/svelte";
   import { api, type InstallStatus, type Settings } from "$lib/api";
-  import { app, applyTheme, ask, attempt, loadEverything, refreshStatus, toast } from "$lib/app.svelte";
+  import { app, applyTheme, ask, attempt, loadEverything, loadMessages, refreshStatus, toast } from "$lib/app.svelte";
 
   let settings = $state<Settings | null>(null);
   let blocked = $state<string[]>([]);
@@ -40,6 +40,13 @@
   }
 
   const save = () => attempt(() => api.setSettings($state.snapshot(settings!)));
+
+  async function saveGrouping() {
+    await save();
+    app.grouped = settings!.conversations;
+    app.conversation = [];
+    await attempt(loadMessages);
+  }
 
   // The account whose signature is being edited.
   let signing = $state<number | null>(null);
@@ -124,6 +131,7 @@
           {/each}
         </div>
       </div>
+      <label class="check"><input type="checkbox" bind:checked={settings.conversations} onchange={saveGrouping} /> Group messages into conversations</label>
       <label class="check"><input type="checkbox" bind:checked={settings.notifications} onchange={save} /> Notify me about new mail</label>
       <label class="check"><input type="checkbox" bind:checked={settings.autostart} onchange={save} /> Start in the background when I log in</label>
       <label class="check"><input type="checkbox" bind:checked={settings.check_updates} onchange={save} /> Check for a new version when the app starts (AppImage only)</label>

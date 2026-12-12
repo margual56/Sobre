@@ -1,7 +1,7 @@
 <script lang="ts">
   import { Paperclip, ShieldX, Star } from "@lucide/svelte";
   import { api } from "$lib/api";
-  import { app, attempt, select } from "$lib/app.svelte";
+  import { app, attempt, isUnread, select, showsConversations } from "$lib/app.svelte";
   import { senderLabel, shortDate } from "$lib/format";
   import Avatar from "./Avatar.svelte";
 
@@ -39,11 +39,12 @@
   {:else}
     <div style:height="{first * ROW}px"></div>
     {#each visible as m (m.id)}
-      <button class="row" class:selected={m.id === app.selectedId} class:unread={!m.seen} onclick={() => select(m.id)}>
+      <button class="row" class:selected={m.id === app.selectedId} class:unread={isUnread(m)} onclick={() => select(m.id)}>
         <Avatar name={m.from_name} addr={m.from_addr} verified={m.auth_verdict === "verified"} />
         <span class="text">
           <span class="top">
             <span class="name">{senderLabel(m.from_name, m.from_addr)}</span>
+            {#if showsConversations() && m.thread_count > 1}<span class="count" title="{m.thread_count} messages in this conversation">{m.thread_count}</span>{/if}
             {#if m.auth_verdict === "failed"}<span class="bad" title="This message failed authenticity checks"><ShieldX size={14} /></span>{/if}
             {#if m.flagged}<span class="star"><Star size={13} /></span>{/if}
             {#if m.has_attachments}<span class="clip"><Paperclip size={13} /></span>{/if}
@@ -74,6 +75,7 @@
   .top { display: flex; align-items: center; gap: 5px; }
   .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 0 1 auto; color: var(--muted); }
   .unread .name { font-weight: 650; color: var(--text); }
+  .count { flex: none; font-size: 11.5px; color: var(--muted); border: 1px solid var(--line); border-radius: 8px; padding: 0 5px; }
   .date { margin-left: auto; padding-left: 8px; font-size: 12px; color: var(--faint); flex: none; }
   .unread .date { color: var(--accent); font-weight: 600; }
   .addr { font-size: 12px; color: var(--faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-height: 16px; }

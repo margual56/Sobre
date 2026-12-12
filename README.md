@@ -44,6 +44,8 @@ Just curious? You can [try it without signing in](#try-it-without-signing-in).
 
 ## What it does
 
+- **Conversations:** replies are grouped with the mail they answer, including
+  your own. You can turn this off in Settings.
 - **Several accounts in one inbox**, with search, and a switcher for accounts
   and folders.
 - **Works with any IMAP provider.** Server settings are found from your address.

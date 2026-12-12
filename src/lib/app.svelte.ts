@@ -28,6 +28,10 @@ export const app = $state({
   messages: [] as MessageRow[],
   selectedId: null as number | null,
   detail: null as MessageDetail | null,
+  /** The conversation around the message being read, oldest first. */
+  conversation: [] as MessageRow[],
+  /** Whether the list shows one row per conversation. */
+  grouped: true,
   detailError: "",
   loadingDetail: false,
   filter: { accountId: null as number | null, role: "inbox", folderId: null as number | null, search: "" },
@@ -66,10 +70,12 @@ export function applyTheme(theme: Theme) {
   else document.documentElement.dataset.theme = theme;
 }
 
-/** Read the saved theme; only possible once the store is unlocked. */
-export async function loadTheme() {
+/** Read the saved display settings; only possible once the store is unlocked. */
+export async function loadDisplay() {
   try {
-    applyTheme((await api.settings()).theme);
+    const settings = await api.settings();
+    applyTheme(settings.theme);
+    app.grouped = settings.conversations;
   } catch {
     applyTheme("system");
   }
@@ -106,7 +112,7 @@ export async function refreshStatus() {
   app.demo = status.demo;
   app.trayProblem = status.tray_problem;
   if (status.stage === "ready") {
-    await loadTheme();
+    await loadDisplay();
     await loadEverything();
   }
 }
@@ -127,42 +133,74 @@ export async function loadMessages() {
     folder_id: app.filter.folderId,
     role: app.filter.role,
     search: app.filter.search.trim() || null,
+    conversations: app.grouped,
     limit: 500,
   });
   if (token !== listToken) return;
   app.messages = rows;
   if (app.selectedId !== null && !rows.some((r) => r.id === app.selectedId)) {
-    app.selectedId = null;
-    app.detail = null;
+    // A new reply becomes the row of its conversation; keep reading where we were.
+    const thread = app.detail?.row.thread;
+    const row = app.grouped ? rows.find((r) => r.thread === thread) : undefined;
+    app.selectedId = row?.id ?? null;
+    if (!row) app.detail = null;
+  }
+  if (app.detail) await loadConversation(app.detail.row.id);
+}
+
+async function loadConversation(id: number) {
+  const rows = app.grouped ? await api.conversation(id) : [];
+  if (app.detail?.row.id === id) app.conversation = rows;
+}
+
+let openToken = 0;
+
+/** Show a message in the reader without moving the selection in the list. */
+export async function open(id: number) {
+  const token = ++openToken;
+  app.detailError = "";
+  app.link = null;
+  app.loadingDetail = true;
+  try {
+    const detail = await api.message(id);
+    if (token !== openToken) return;
+    app.detail = detail;
+    await loadConversation(id);
+    if (!detail.row.seen) {
+      for (const row of [...app.messages, ...app.conversation]) {
+        if (row.id === id) row.seen = true;
+        if (row.folder_id === detail.row.folder_id && row.thread === detail.row.thread && row.thread_unread > 0) row.thread_unread -= 1;
+      }
+      await api.setFlag([id], "seen", true);
+    }
+  } catch (e) {
+    if (token === openToken) {
+      app.detail = null;
+      app.detailError = errorText(e);
+    }
+  } finally {
+    if (token === openToken) app.loadingDetail = false;
   }
 }
 
 export async function select(id: number | null) {
   app.selectedId = id;
+  if (id !== null) return open(id);
+  openToken++;
+  app.detail = null;
   app.detailError = "";
   app.link = null;
-  if (id === null) {
-    app.detail = null;
-    return;
-  }
-  app.loadingDetail = true;
-  try {
-    const detail = await api.message(id);
-    if (app.selectedId !== id) return;
-    app.detail = detail;
-    if (!detail.row.seen) {
-      const row = app.messages.find((m) => m.id === id);
-      if (row) row.seen = true;
-      await api.setFlag([id], "seen", true);
-    }
-  } catch (e) {
-    if (app.selectedId === id) {
-      app.detail = null;
-      app.detailError = errorText(e);
-    }
-  } finally {
-    if (app.selectedId === id) app.loadingDetail = false;
-  }
+  app.loadingDetail = false;
+}
+
+export const isUnread = (row: MessageRow) => !row.seen || (showsConversations() && row.thread_unread > 0);
+
+/** Search results are single messages even when folders are grouped. */
+export const showsConversations = () => app.grouped && !app.filter.search.trim();
+
+/** What an action on a list row applies to: the message, or its conversation in that folder. */
+async function targets(row: MessageRow): Promise<number[]> {
+  return showsConversations() ? api.conversationIds(row.id) : [row.id];
 }
 
 export function selectedRow(): MessageRow | null {
@@ -176,14 +214,14 @@ export function step(delta: number) {
   if (next) void select(next.id);
 }
 
-/** Remove the selected message from view and pick its neighbour. */
-async function removeSelected(action: (id: number) => Promise<unknown>) {
+/** Remove the selected message or conversation from view and pick its neighbour. */
+async function removeSelected(action: (ids: number[]) => Promise<unknown>) {
   const row = selectedRow();
   if (!row) return;
   const i = app.messages.indexOf(row);
   const neighbour = app.messages[i + 1] ?? app.messages[i - 1] ?? null;
   const done = await attempt(async () => {
-    await action(row.id);
+    await action(await targets(row));
     return true;
   });
   if (!done) return;
@@ -196,8 +234,11 @@ export const actions = {
     attempt(async () => {
       const row = selectedRow();
       if (!row) return;
-      row.seen = !row.seen;
-      await api.setFlag([row.id], "seen", row.seen);
+      const seen = isUnread(row);
+      const ids = seen ? await targets(row) : [row.id];
+      row.seen = seen;
+      row.thread_unread = seen ? 0 : 1;
+      await api.setFlag(ids, "seen", seen);
     }),
   toggleStar: () =>
     attempt(async () => {
@@ -206,12 +247,12 @@ export const actions = {
       row.flagged = !row.flagged;
       await api.setFlag([row.id], "flagged", row.flagged);
     }),
-  remove: () => removeSelected((id) => api.move([id], "trash")),
-  archive: () => removeSelected((id) => api.move([id], "archive")),
-  spam: () => removeSelected((id) => api.move([id], "junk")),
-  notSpam: () => removeSelected((id) => api.move([id], "inbox")),
+  remove: () => removeSelected((ids) => api.move(ids, "trash")),
+  archive: () => removeSelected((ids) => api.move(ids, "archive")),
+  spam: () => removeSelected((ids) => api.move(ids, "junk")),
+  notSpam: () => removeSelected((ids) => api.move(ids, "inbox")),
   block: async (domain: boolean) => {
-    const row = selectedRow();
+    const row = app.detail?.row ?? selectedRow();
     if (!row) return;
     const pattern = domain ? row.from_addr.slice(row.from_addr.lastIndexOf("@") + 1) : row.from_addr;
     const blocked = await attempt(() => api.block(pattern));
@@ -293,9 +334,9 @@ export async function startListening() {
         break;
       case "message_updated":
         scheduleReload();
-        if (payload.id === app.selectedId && app.detail && !app.detail.auth) {
+        if (payload.id === app.detail?.row.id && !app.detail.auth) {
           void api.message(payload.id).then((d) => {
-            if (app.selectedId === payload.id) app.detail = d;
+            if (app.detail?.row.id === payload.id) app.detail = d;
           });
         }
         break;
@@ -303,7 +344,7 @@ export async function startListening() {
         app.sync[payload.account_id] = { state: payload.state, detail: payload.detail };
         break;
       case "theme_changed":
-        void loadTheme();
+        void loadDisplay();
         break;
       case "sent":
         toast("Message sent.");

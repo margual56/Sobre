@@ -2,7 +2,7 @@ use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 
-use super::now;
+use super::{now, threads};
 use crate::mail::parse::{Contact, Envelope};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -207,11 +207,21 @@ pub struct MessageRow {
     pub has_attachments: bool,
     pub preview: String,
     pub auth_verdict: Option<String>,
+    pub thread: i64,
+    /// Messages in the conversation, counting each one once.
+    pub thread_count: i64,
+    /// Unread messages of the conversation in this folder.
+    pub thread_unread: i64,
 }
 
 const ROW_COLS: &str = "m.id, m.account_id, m.folder_id, f.role, m.uid, m.subject, m.from_name, \
                         m.from_addr, m.date, m.seen, m.flagged, m.answered, m.has_attachments, \
-                        m.preview, m.auth_verdict";
+                        m.preview, m.auth_verdict, coalesce(m.thread, -m.id), \
+                        (SELECT count(DISTINCT coalesce(t.message_id, t.id)) FROM messages t \
+                         JOIN folders tf ON tf.id = t.folder_id WHERE t.thread = m.thread \
+                         AND (tf.role NOT IN ('junk', 'trash', 'drafts') OR tf.id = m.folder_id)), \
+                        (SELECT count(*) FROM messages t WHERE t.thread = m.thread \
+                         AND t.folder_id = m.folder_id AND t.seen = 0)";
 
 fn message_row(r: &Row) -> rusqlite::Result<MessageRow> {
     Ok(MessageRow {
@@ -230,6 +240,9 @@ fn message_row(r: &Row) -> rusqlite::Result<MessageRow> {
         has_attachments: r.get(12)?,
         preview: r.get(13)?,
         auth_verdict: r.get(14)?,
+        thread: r.get(15)?,
+        thread_count: r.get(16)?,
+        thread_unread: r.get(17)?,
     })
 }
 
@@ -241,6 +254,9 @@ pub struct ListQuery {
     pub role: Option<String>,
     #[serde(default)]
     pub search: Option<String>,
+    /// Show only the newest message of each conversation. Drafts are always listed.
+    #[serde(default)]
+    pub conversations: bool,
     #[serde(default)]
     pub offset: u32,
     #[serde(default)]
@@ -268,12 +284,24 @@ pub fn list_messages(conn: &Connection, q: &ListQuery) -> Result<Vec<MessageRow>
                      WHEN ?5 IS NOT NULL THEN f.role NOT IN ('junk', 'trash')
                      ELSE f.role = ?3 END)
            AND (?5 IS NULL OR m.id IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?5))
+           AND (?7 = 0 OR ?5 IS NOT NULL OR f.role = 'drafts' OR m.thread IS NULL OR NOT EXISTS (
+                SELECT 1 FROM messages newer WHERE newer.thread = m.thread
+                   AND newer.folder_id = m.folder_id
+                   AND (newer.date, newer.id) > (m.date, m.id)))
          ORDER BY m.date DESC, m.id DESC LIMIT ?4 OFFSET ?6"
     );
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt
         .query_map(
-            params![q.account_id, q.folder_id, role, limit, fts, q.offset],
+            params![
+                q.account_id,
+                q.folder_id,
+                role,
+                limit,
+                fts,
+                q.offset,
+                q.conversations
+            ],
             message_row,
         )?
         .collect::<rusqlite::Result<_>>()?;
@@ -288,6 +316,49 @@ pub fn message(conn: &Connection, id: i64) -> Result<Option<MessageRow>> {
             message_row,
         )
         .optional()?)
+}
+
+/// The conversation around a message, oldest first. Copies of one message in
+/// several folders are listed once, preferring the folder being read.
+pub fn conversation(conn: &Connection, id: i64) -> Result<Vec<MessageRow>> {
+    let Some(opened) = message(conn, id)? else {
+        return Ok(Vec::new());
+    };
+    let sql = format!(
+        "SELECT {ROW_COLS}, coalesce(m.message_id, m.id) FROM messages m
+         JOIN folders f ON f.id = m.folder_id
+         WHERE m.id = ?1 OR (m.thread = ?2
+           AND (f.role NOT IN ('junk', 'trash', 'drafts') OR m.folder_id = ?3))
+         ORDER BY m.id = ?1 DESC, m.folder_id = ?3 DESC, m.id"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows: Vec<(MessageRow, rusqlite::types::Value)> = stmt
+        .query_map(params![id, opened.thread, opened.folder_id], |r| {
+            Ok((message_row(r)?, r.get(18)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut out: Vec<(MessageRow, rusqlite::types::Value)> = Vec::new();
+    for (row, key) in rows {
+        if !out.iter().any(|(_, k)| *k == key) {
+            out.push((row, key));
+        }
+    }
+    out.sort_by_key(|(row, _)| (row.date, row.id));
+    Ok(out.into_iter().map(|(row, _)| row).collect())
+}
+
+/// The messages of a conversation that are in the same folder as `id`.
+pub fn conversation_in_folder(conn: &Connection, id: i64) -> Result<Vec<i64>> {
+    let mut stmt = conn.prepare(
+        "SELECT o.id FROM messages m JOIN folders f ON f.id = m.folder_id JOIN messages o
+            ON o.id = m.id
+            OR (o.thread = m.thread AND o.folder_id = m.folder_id AND f.role != 'drafts')
+         WHERE m.id = ?1",
+    )?;
+    let rows = stmt
+        .query_map([id], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(rows)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -337,20 +408,32 @@ pub struct NewMessage<'a> {
 
 pub fn insert_message(conn: &Connection, m: &NewMessage) -> Result<Option<i64>> {
     let e = m.envelope;
-    let changed = conn.execute(
-        "INSERT OR IGNORE INTO messages
+    let known: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM messages WHERE folder_id = ?1 AND uid = ?2)",
+        params![m.folder_id, m.uid],
+        |r| r.get(0),
+    )?;
+    if known {
+        return Ok(None);
+    }
+    let thread = threads::assign(
+        conn,
+        m.account_id,
+        e.message_id.as_deref(),
+        e.in_reply_to.as_deref(),
+        e.references.as_deref(),
+    )?;
+    conn.execute(
+        "INSERT INTO messages
             (account_id, folder_id, uid, message_id, in_reply_to, refs, subject, from_name, from_addr,
-             to_json, cc_json, reply_to, date, size, seen, flagged, answered)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+             to_json, cc_json, reply_to, date, size, seen, flagged, answered, thread)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
         params![
             m.account_id, m.folder_id, m.uid, e.message_id, e.in_reply_to, e.references, e.subject,
             e.from.name, e.from.addr, serde_json::to_string(&e.to)?, serde_json::to_string(&e.cc)?,
-            e.reply_to, e.date, m.size, m.seen, m.flagged, m.answered
+            e.reply_to, e.date, m.size, m.seen, m.flagged, m.answered, thread
         ],
     )?;
-    if changed == 0 {
-        return Ok(None);
-    }
     let id = conn.last_insert_rowid();
     conn.execute(
         "INSERT INTO messages_fts (rowid, subject, sender, body) VALUES (?1, ?2, ?3, '')",
@@ -603,6 +686,86 @@ mod tests {
             oauth_provider: None,
             signature: String::new(),
         }
+    }
+
+    #[test]
+    fn replies_are_grouped_into_conversations() {
+        let (conn, dir) = test_db();
+        let acc = insert_account(&conn, &sample_account()).unwrap();
+        let roles = [("INBOX", "inbox"), ("Sent", "sent"), ("Trash", "trash")];
+        sync_folders(&conn, acc, &roles.map(|(n, r)| (n.into(), r.into()))).unwrap();
+        let folder = |role: &str| folder_by_role(&conn, acc, role).unwrap().unwrap().id;
+        let add = |role: &str, uid: u32, id: &str, reply_to: Option<&str>, refs: Option<&str>| {
+            let envelope = Envelope {
+                message_id: Some(id.into()),
+                in_reply_to: reply_to.map(str::to_string),
+                references: refs.map(str::to_string),
+                date: i64::from(uid),
+                ..Default::default()
+            };
+            let new = NewMessage {
+                account_id: acc,
+                folder_id: folder(role),
+                uid,
+                size: 1,
+                seen: false,
+                flagged: false,
+                answered: false,
+                envelope: &envelope,
+            };
+            insert_message(&conn, &new).unwrap().unwrap()
+        };
+        let list = |conversations| {
+            let query = ListQuery {
+                conversations,
+                ..Default::default()
+            };
+            list_messages(&conn, &query).unwrap()
+        };
+
+        let first = add("inbox", 1, "a@x", None, None);
+        add("inbox", 2, "other@x", None, None);
+        add("sent", 3, "b@x", Some("<a@x>"), Some("<a@x>"));
+        // Arrives before the message it answers, so nothing links it yet.
+        let last = add("inbox", 5, "d@x", Some("<c@x>"), None);
+        assert_eq!(list(true).len(), 3);
+        // This one refers to both halves and joins them.
+        let third = add("inbox", 4, "c@x", Some("<b@x>"), Some("<a@x> <b@x>"));
+
+        assert_eq!(list(false).len(), 4);
+        let grouped = list(true);
+        assert_eq!(grouped.len(), 2);
+        assert_eq!(
+            (
+                grouped[0].id,
+                grouped[0].thread_count,
+                grouped[0].thread_unread
+            ),
+            (last, 4, 3)
+        );
+        assert_eq!(grouped[1].thread_count, 1);
+
+        // A copy of a message in another folder is not shown twice.
+        add("sent", 6, "a@x", None, None);
+        add("trash", 7, "e@x", Some("<d@x>"), None);
+        let shown: Vec<i64> = conversation(&conn, last)
+            .unwrap()
+            .iter()
+            .map(|m| m.date)
+            .collect();
+        assert_eq!(shown, [1, 3, 4, 5]);
+        let mut here = conversation_in_folder(&conn, last).unwrap();
+        here.sort_unstable();
+        let mut expected = [first, last, third];
+        expected.sort_unstable();
+        assert_eq!(here, expected);
+
+        // Rebuilding from scratch gives the same groups.
+        conn.execute_batch("UPDATE messages SET thread = NULL; DELETE FROM threads;")
+            .unwrap();
+        threads::assign_missing(&conn).unwrap();
+        assert_eq!(list(true).len(), 2);
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]

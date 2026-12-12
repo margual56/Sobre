@@ -4,13 +4,15 @@
     ShieldAlert, Star, Trash2,
   } from "@lucide/svelte";
   import { api } from "$lib/api";
-  import { actions, app, attempt, loadMessages, selectedRow, startCompose } from "$lib/app.svelte";
+  import { actions, app, attempt, isUnread, loadMessages, selectedRow, startCompose } from "$lib/app.svelte";
 
   const roles = [
     ["inbox", "Inbox"], ["sent", "Sent"], ["drafts", "Drafts"], ["archive", "Archive"], ["junk", "Spam"], ["trash", "Trash"],
   ] as const;
 
   const row = $derived(selectedRow());
+  // Blocking applies to the sender on screen, who may not be the one in the list.
+  const sender = $derived((app.detail?.row ?? row)?.from_addr ?? "");
   const inJunk = $derived(row?.folder_role === "junk");
   const busy = $derived(Object.values(app.sync).some((s) => s.state === "syncing" || s.state === "connecting"));
   const problem = $derived(Object.entries(app.sync).find(([, s]) => s.state === "error"));
@@ -67,8 +69,8 @@
     <button class="tool" title="Reply all (a)" disabled={!app.detail} onclick={() => startCompose("replyAll")}><ReplyAll size={17} /></button>
     <button class="tool" title="Forward (f)" disabled={!app.detail} onclick={() => startCompose("forward")}><Forward size={17} /></button>
     <span class="sep"></span>
-    <button class="tool" title={row?.seen ? "Mark as unread (u)" : "Mark as read (u)"} disabled={!row} onclick={actions.toggleRead}>
-      {#if row?.seen}<Mail size={17} />{:else}<MailOpen size={17} />{/if}
+    <button class="tool" title={row && !isUnread(row) ? "Mark as unread (u)" : "Mark as read (u)"} disabled={!row} onclick={actions.toggleRead}>
+      {#if row && !isUnread(row)}<Mail size={17} />{:else}<MailOpen size={17} />{/if}
     </button>
     <button class="tool" class:on={row?.flagged} title="Star (s)" disabled={!row} onclick={actions.toggleStar}><Star size={17} /></button>
     <button class="tool" title="Archive (e)" disabled={!row || row.folder_role === "archive"} onclick={actions.archive}><Archive size={17} /></button>
@@ -84,8 +86,8 @@
       {#if blockMenu && row}
         <button class="backdrop" aria-label="Close menu" onclick={() => (blockMenu = false)}></button>
         <div class="menu">
-          <button onclick={() => { blockMenu = false; void actions.block(false); }}>Block <b>{row.from_addr}</b></button>
-          <button onclick={() => { blockMenu = false; void actions.block(true); }}>Block everyone at <b>{row.from_addr.split("@")[1]}</b></button>
+          <button onclick={() => { blockMenu = false; void actions.block(false); }}>Block <b>{sender}</b></button>
+          <button onclick={() => { blockMenu = false; void actions.block(true); }}>Block everyone at <b>{sender.split("@")[1]}</b></button>
         </div>
       {/if}
     </span>

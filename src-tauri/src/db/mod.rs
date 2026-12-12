@@ -1,5 +1,6 @@
 pub mod key;
 pub mod store;
+pub mod threads;
 
 use std::path::{Path, PathBuf};
 
@@ -42,6 +43,9 @@ pub fn open(data_dir: &Path, key: &DbKey) -> Result<Connection> {
     conn.pragma_update(None, "temp_store", "MEMORY")?;
     conn.execute_batch(SCHEMA).context("creating the schema")?;
     add_column(&conn, "accounts", "signature", "TEXT NOT NULL DEFAULT ''")?;
+    add_column(&conn, "messages", "thread", "INTEGER")?;
+    conn.execute_batch("CREATE INDEX IF NOT EXISTS messages_by_thread ON messages (thread)")?;
+    threads::assign_missing(&conn)?;
     conn.execute_batch(
         "UPDATE messages SET auth_verdict = NULL, auth_detail = NULL
            WHERE auth_verdict IS NOT NULL

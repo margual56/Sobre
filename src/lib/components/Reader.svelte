@@ -1,8 +1,8 @@
 <script lang="ts">
-  import { BellOff, Download, ExternalLink, ImageOff, Paperclip, TriangleAlert } from "@lucide/svelte";
+  import { BellOff, Download, ExternalLink, ImageOff, Paperclip, ShieldX, TriangleAlert } from "@lucide/svelte";
   import { api } from "$lib/api";
-  import { app, ask, attempt, toast } from "$lib/app.svelte";
-  import { fileSize, longDate, senderLabel } from "$lib/format";
+  import { app, ask, attempt, open, toast } from "$lib/app.svelte";
+  import { fileSize, longDate, senderLabel, shortDate } from "$lib/format";
   import AuthBadge from "./AuthBadge.svelte";
   import Avatar from "./Avatar.svelte";
 
@@ -78,6 +78,18 @@
   {:else}
     <header class="head">
       <h1 class="selectable">{detail.row.subject || "(no subject)"}</h1>
+      {#if app.conversation.length > 1}
+        <div class="conversation" aria-label="Messages in this conversation">
+          {#each app.conversation as m (m.id)}
+            <button class:on={m.id === detail.row.id} class:unread={!m.seen} aria-current={m.id === detail.row.id} onclick={() => open(m.id)}>
+              <span class="name">{m.folder_role === "sent" ? "You" : senderLabel(m.from_name, m.from_addr)}</span>
+              {#if m.auth_verdict === "failed"}<span class="forged" title="This message failed authenticity checks"><ShieldX size={13} /></span>{/if}
+              <span class="snippet">{m.preview}</span>
+              <span class="when">{shortDate(m.date)}</span>
+            </button>
+          {/each}
+        </div>
+      {/if}
       <div class="from">
         <Avatar name={detail.row.from_name} addr={detail.row.from_addr} verified={detail.auth?.verdict === "verified"} size={42} />
         <div class="who selectable">
@@ -152,6 +164,16 @@
   .blank { margin: auto; color: var(--muted); padding: 24px; text-align: center; }
   .head { padding: 16px 20px 10px; border-bottom: 1px solid var(--line); }
   h1 { font-size: 19px; margin: 0 0 12px; line-height: 1.3; overflow-wrap: anywhere; }
+  .conversation { max-height: 24vh; overflow-y: auto; margin-bottom: 12px; border: 1px solid var(--line); border-radius: 8px; }
+  .conversation button { display: flex; align-items: center; gap: 8px; width: 100%; padding: 5px 10px; border: 0; background: none; text-align: left; font-size: 13px; }
+  .conversation button + button { border-top: 1px solid var(--line); }
+  .conversation button:hover { background: var(--hover); }
+  .conversation button.on { background: var(--accent-soft); }
+  .conversation .name { flex: none; max-width: 40%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .conversation .unread .name { font-weight: 650; }
+  .conversation .snippet { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--faint); }
+  .conversation .when { flex: none; font-size: 12px; color: var(--faint); }
+  .conversation .forged { color: var(--bad); display: inline-flex; }
   .from { display: flex; gap: 12px; align-items: flex-start; }
   .who { min-width: 0; flex: 1; overflow-wrap: anywhere; }
   .small { font-size: 12.5px; }

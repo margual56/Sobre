@@ -53,10 +53,20 @@ CREATE TABLE IF NOT EXISTS messages (
     auth_results    TEXT,                    -- provider's Authentication-Results header
     auth_verdict    TEXT,                    -- verified | unverified | failed
     auth_detail     TEXT,                    -- JSON report
+    thread          INTEGER,                 -- shared by the messages of a conversation
     UNIQUE (folder_id, uid)
 );
 CREATE INDEX IF NOT EXISTS messages_by_folder_date ON messages (folder_id, date DESC);
 CREATE INDEX IF NOT EXISTS messages_by_from ON messages (from_addr);
+
+-- Which conversation a Message-ID belongs to, including ones only seen in a reply.
+CREATE TABLE IF NOT EXISTS threads (
+    account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    message_id TEXT NOT NULL,
+    thread     INTEGER NOT NULL,
+    PRIMARY KEY (account_id, message_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS threads_by_thread ON threads (thread);
 
 CREATE TABLE IF NOT EXISTS bodies (
     message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,

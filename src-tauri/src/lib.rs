@@ -217,6 +217,8 @@ pub fn run() {
             commands::list_folders,
             commands::list_messages,
             commands::unread_count,
+            commands::get_conversation,
+            commands::conversation_ids,
             commands::get_message,
             commands::sender_icon,
             commands::quote_text,
