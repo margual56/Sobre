@@ -89,7 +89,7 @@ pub fn save(
         raw: STANDARD.encode(raw),
         replaces,
     };
-    store::push_op(conn, account.id, &serde_json::to_string(&op)?)?;
+    store::push_op(conn, account.id, &serde_json::to_string(&op)?, 0)?;
     tx.commit()?;
     Ok(message_id)
 }
@@ -206,7 +206,7 @@ mod tests {
 
         let ops = store::pending_ops(&conn, account.id).unwrap();
         assert_eq!(ops.len(), 1);
-        match serde_json::from_str(&ops[0].1).unwrap() {
+        match serde_json::from_str(&ops[0].payload).unwrap() {
             Op::SaveDraft {
                 message_id,
                 replaces,

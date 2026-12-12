@@ -93,6 +93,7 @@ CREATE TABLE IF NOT EXISTS pending_ops (
     attempts   INTEGER NOT NULL DEFAULT 0,
     last_error TEXT,
     stuck      INTEGER NOT NULL DEFAULT 0,   -- waits for the user to retry or dismiss it
+    due        INTEGER NOT NULL DEFAULT 0,   -- can be undone until then
     created_at INTEGER NOT NULL
 );
 

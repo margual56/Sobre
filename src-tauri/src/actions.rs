@@ -1,9 +1,18 @@
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{atomic::Ordering, Arc},
+    time::Duration,
+};
 
 use anyhow::{bail, Result};
+use serde::{Deserialize, Serialize};
 
 use crate::{
-    db::store::{self, MessageRow},
+    db::{
+        self,
+        store::{self, MessageRow},
+        undo,
+    },
     mail::{
         drafts,
         ops::{self, Op},
@@ -87,6 +96,62 @@ pub fn set_flag(state: &AppState, ids: &[i64], flag: &str, on: bool) -> Result<(
 }
 
 pub fn move_messages(state: &AppState, ids: &[i64], role: &str) -> Result<()> {
+    let changes = queue_move(state, ids, role, 0)?;
+    poke_for(state, &changes);
+    Ok(())
+}
+
+const UNDO_SECONDS: i64 = if cfg!(test) { 2 } else { 10 };
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Change {
+    id: i64,
+    account_id: i64,
+}
+
+fn poke_for(state: &AppState, changes: &[Change]) {
+    let accounts: BTreeSet<i64> = changes.iter().map(|c| c.account_id).collect();
+    for account_id in accounts {
+        state.poke(account_id);
+    }
+}
+
+/// Returns what `undo_move` needs.
+pub fn move_undoable(state: &Arc<AppState>, ids: &[i64], role: &str) -> Result<Vec<Change>> {
+    state.with_db(|c| undo::remember(c, ids))?;
+    let changes = queue_move(state, ids, role, db::now() + UNDO_SECONDS)?;
+    let turn = state.undo_turn.fetch_add(1, Ordering::Relaxed) + 1;
+    let (state, made) = (state.clone(), changes.clone());
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(UNDO_SECONDS as u64)).await;
+        if state.undo_turn.load(Ordering::Relaxed) == turn {
+            state.with_db(undo::forget).ok();
+        }
+        poke_for(&state, &made);
+    });
+    Ok(changes)
+}
+
+pub fn undo_move(state: &AppState, changes: &[Change]) -> Result<()> {
+    state.with_db(|c| {
+        let tx = c.unchecked_transaction()?;
+        for change in changes {
+            if !store::cancel_op(c, change.id)? {
+                bail!("it is too late to undo this");
+            }
+        }
+        undo::restore(c)?;
+        tx.commit()?;
+        Ok(())
+    })?;
+    // Fetches what could not be restored.
+    poke_for(state, changes);
+    changed(state, changes.iter().map(|c| c.account_id));
+    Ok(())
+}
+
+fn queue_move(state: &AppState, ids: &[i64], role: &str, due: i64) -> Result<Vec<Change>> {
+    let mut changes = Vec::new();
     if !matches!(role, "trash" | "junk" | "archive" | "inbox") {
         bail!("cannot move to {role}");
     }
@@ -132,11 +197,19 @@ pub fn move_messages(state: &AppState, ids: &[i64], role: &str) -> Result<()> {
             }
         };
         let local: Vec<i64> = rows.iter().map(|r| r.id).collect();
-        state.with_db(|c| store::delete_messages(c, &local))?;
-        ops::enqueue(state, *account_id, &op)?;
+        changes.push(state.with_db(|c| {
+            let tx = c.unchecked_transaction()?;
+            store::delete_messages(c, &local)?;
+            let id = store::push_op(c, *account_id, &serde_json::to_string(&op)?, due)?;
+            tx.commit()?;
+            Ok(Change {
+                id,
+                account_id: *account_id,
+            })
+        })?);
     }
     changed(state, groups.keys().map(|(a, _)| *a));
-    Ok(())
+    Ok(changes)
 }
 
 pub fn block_sender(state: &AppState, pattern: &str) -> Result<String> {
@@ -166,4 +239,71 @@ pub fn block_sender(state: &AppState, pattern: &str) -> Result<String> {
     // Without a Junk folder the mail stays where it is.
     move_messages(state, &ids, "junk").ok();
     Ok(pattern)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mail::fake_server::{Client, FakeServer};
+
+    #[tokio::test]
+    async fn a_move_can_be_undone_until_it_is_sent() {
+        let server = FakeServer::start().await;
+        server.deliver("first");
+        server.deliver("second");
+        let client = Client::new(&server);
+        client.sync().await;
+        let before = client.list("inbox");
+        let ids: Vec<i64> = before.iter().map(|m| m.id).collect();
+
+        let changes = move_undoable(&client.state, &ids, "trash").unwrap();
+        assert!(client.list("inbox").is_empty());
+        client.state.poke(client.account.id);
+        client.until_idle().await;
+        assert!(client.list("inbox").is_empty());
+        undo_move(&client.state, &changes).unwrap();
+        let after = client.list("inbox");
+        assert_eq!(after.iter().map(|m| m.id).collect::<Vec<_>>(), ids);
+        assert_eq!(after[0].preview, before[0].preview);
+        let body = client.state.with_db(|c| store::body(c, ids[0])).unwrap();
+        assert!(body.is_some());
+        let found = client
+            .state
+            .with_db(|c| {
+                let query = store::ListQuery {
+                    search: Some("second".into()),
+                    ..Default::default()
+                };
+                store::list_messages(c, &query)
+            })
+            .unwrap();
+        assert_eq!(found.len(), 1);
+
+        let changes = move_undoable(&client.state, &ids[..1], "trash").unwrap();
+        client
+            .until("the move", || client.subjects("trash") == ["second"])
+            .await;
+        assert!(undo_move(&client.state, &changes).is_err());
+        assert_eq!(server.contents().count("UID MOVE"), 1);
+        assert_eq!(client.subjects("inbox"), ["first"]);
+    }
+
+    #[tokio::test]
+    async fn undoing_works_when_new_mail_took_the_place() {
+        let server = FakeServer::start().await;
+        server.deliver("moved");
+        let client = Client::new(&server);
+        client.sync().await;
+        let id = client.list("inbox")[0].id;
+        let changes = move_undoable(&client.state, &[id], "archive").unwrap();
+        server.deliver("new");
+        client
+            .until("new mail", || client.subjects("inbox") == ["new"])
+            .await;
+        assert_eq!(client.list("inbox")[0].id, id);
+        undo_move(&client.state, &changes).unwrap();
+        client
+            .until("both", || client.subjects("inbox").len() == 2)
+            .await;
+    }
 }

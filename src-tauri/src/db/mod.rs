@@ -1,6 +1,7 @@
 pub mod key;
 pub mod store;
 pub mod threads;
+pub mod undo;
 
 use std::path::{Path, PathBuf};
 
@@ -43,7 +44,9 @@ pub fn open(data_dir: &Path, key: &DbKey) -> Result<Connection> {
     conn.execute_batch(SCHEMA).context("creating the schema")?;
     add_column(&conn, "accounts", "signature", "TEXT NOT NULL DEFAULT ''")?;
     add_column(&conn, "messages", "thread", "INTEGER")?;
-    add_column(&conn, "pending_ops", "stuck", "INTEGER NOT NULL DEFAULT 0")?;
+    for column in ["stuck", "due"] {
+        add_column(&conn, "pending_ops", column, "INTEGER NOT NULL DEFAULT 0")?;
+    }
     if add_column(&conn, "messages", "received", "INTEGER NOT NULL DEFAULT 0")? {
         conn.execute("UPDATE messages SET received = date", [])?;
     }

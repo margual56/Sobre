@@ -712,21 +712,43 @@ pub fn trust_images(conn: &Connection, addr: &str, trusted: bool) -> Result<()> 
     Ok(())
 }
 
-pub fn push_op(conn: &Connection, account_id: i64, payload: &str) -> Result<()> {
+pub fn push_op(conn: &Connection, account_id: i64, payload: &str, due: i64) -> Result<i64> {
     conn.execute(
-        "INSERT INTO pending_ops (account_id, payload, created_at) VALUES (?1, ?2, ?3)",
-        params![account_id, payload, now()],
+        "INSERT INTO pending_ops (account_id, payload, due, created_at) VALUES (?1, ?2, ?3, ?4)",
+        params![account_id, payload, due, now()],
     )?;
-    Ok(())
+    Ok(conn.last_insert_rowid())
 }
 
-pub fn pending_ops(conn: &Connection, account_id: i64) -> Result<Vec<(i64, String, i64)>> {
+/// Returns whether the change was still waiting.
+pub fn cancel_op(conn: &Connection, id: i64) -> Result<bool> {
+    Ok(conn.execute(
+        "DELETE FROM pending_ops WHERE id = ?1 AND due > ?2",
+        [id, now()],
+    )? > 0)
+}
+
+pub struct PendingOp {
+    pub id: i64,
+    pub payload: String,
+    pub attempts: i64,
+    pub due: i64,
+}
+
+pub fn pending_ops(conn: &Connection, account_id: i64) -> Result<Vec<PendingOp>> {
     let mut stmt = conn.prepare(
-        "SELECT id, payload, attempts FROM pending_ops
+        "SELECT id, payload, attempts, due FROM pending_ops
          WHERE account_id = ?1 AND NOT stuck ORDER BY id",
     )?;
     let rows = stmt
-        .query_map([account_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .query_map([account_id], |r| {
+            Ok(PendingOp {
+                id: r.get(0)?,
+                payload: r.get(1)?,
+                attempts: r.get(2)?,
+                due: r.get(3)?,
+            })
+        })?
         .collect::<rusqlite::Result<_>>()?;
     Ok(rows)
 }

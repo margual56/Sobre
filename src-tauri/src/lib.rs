@@ -312,6 +312,7 @@ pub fn run() {
             commands::unsubscribe,
             commands::set_flag,
             commands::move_messages,
+            commands::undo_move,
             commands::block_sender,
             commands::unblock_sender,
             commands::list_blocked,

@@ -47,7 +47,7 @@ export const app = $state({
   sync: {} as Record<number, string>,
   troubles: {} as Record<number, string>,
   stuck: [] as StuckChange[],
-  toast: "",
+  toast: null as null | { text: string; undo?: () => Promise<unknown> },
   compose: null as ComposeInit | null,
   dialog: null as null | "settings" | "account" | "stats",
   link: null as string | null,
@@ -96,10 +96,21 @@ if (systemDark) {
 
 let toastTimer: ReturnType<typeof setTimeout> | undefined;
 
-export function toast(text: string) {
-  app.toast = text;
+const TOAST_MS = 5000;
+// The backend waits a little longer than this before it acts.
+const UNDO_MS = 9000;
+
+export function toast(text: string, undo?: () => Promise<unknown>) {
+  app.toast = { text, undo };
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => (app.toast = ""), 5000);
+  toastTimer = setTimeout(() => (app.toast = null), undo ? UNDO_MS : TOAST_MS);
+}
+
+export function undoLast() {
+  const undo = app.toast?.undo;
+  if (!undo) return;
+  app.toast = null;
+  void attempt(undo);
 }
 
 export async function attempt<T>(work: () => Promise<T>): Promise<T | undefined> {
@@ -277,18 +288,26 @@ export function step(delta: number) {
   if (next) void select(next.id);
 }
 
-async function moveSelected(role: Parameters<typeof api.move>[1]) {
+const MOVED = { trash: "Moved to Trash.", archive: "Archived.", junk: "Moved to Spam.", inbox: "Moved to Inbox." };
+
+async function moveSelected(role: keyof typeof MOVED) {
   const row = selectedRow();
   if (!row) return;
+  const forever = role === "trash" && row.folder_role === "trash";
+  if (forever && !(await ask("Delete this forever?", "Delete"))) return;
   const i = app.messages.indexOf(row);
   const neighbour = app.messages[i + 1] ?? app.messages[i - 1] ?? null;
-  const done = await attempt(async () => {
-    await api.move(await targets(row), role);
-    return true;
-  });
-  if (!done) return;
+  const changes = await attempt(async () => api.move(await targets(row), role));
+  if (!changes) return;
   app.messages = app.messages.filter((m) => m.id !== row.id);
   await select(neighbour?.id ?? null);
+  // A draft that was never uploaded is deleted at once.
+  if (!changes.length) return;
+  toast(forever ? "Deleted." : MOVED[role], async () => {
+    await api.undoMove(changes);
+    await loadMessages();
+    if (app.messages.some((m) => m.id === row.id)) await select(row.id);
+  });
 }
 
 export const actions = {

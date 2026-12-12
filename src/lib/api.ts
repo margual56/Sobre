@@ -212,6 +212,11 @@ export interface ServerMatches {
   failed: string[];
 }
 
+export interface Change {
+  id: number;
+  account_id: number;
+}
+
 export interface StuckChange {
   id: number;
   account: string;
@@ -250,7 +255,8 @@ export const api = {
   senderIcon: (domain: string, verified: boolean) => invoke<string | null>("sender_icon", { domain, verified }),
 
   setFlag: (ids: number[], flag: "seen" | "flagged", on: boolean) => invoke<void>("set_flag", { ids, flag, on }),
-  move: (ids: number[], role: "trash" | "junk" | "archive" | "inbox") => invoke<void>("move_messages", { ids, role }),
+  move: (ids: number[], role: "trash" | "junk" | "archive" | "inbox") => invoke<Change[]>("move_messages", { ids, role }),
+  undoMove: (changes: Change[]) => invoke<void>("undo_move", { changes }),
   block: (pattern: string) => invoke<string>("block_sender", { pattern }),
   unblock: (pattern: string) => invoke<void>("unblock_sender", { pattern }),
   blocked: () => invoke<string[]>("list_blocked"),

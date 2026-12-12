@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { actions, app, refreshStatus, startCompose, startListening, step, toast } from "$lib/app.svelte";
+  import { actions, app, refreshStatus, startCompose, startListening, step, toast, undoLast } from "$lib/app.svelte";
   import { api } from "$lib/api";
   import { errorText } from "$lib/format";
   import UpdatePopup from "$lib/components/UpdatePopup.svelte";
@@ -42,6 +42,7 @@
       if (e.key === "Escape") target.blur();
       return;
     }
+    if (e.ctrlKey && e.key === "z") return undoLast();
     if (e.ctrlKey || e.metaKey || e.altKey) return;
     const handlers: Record<string, () => unknown> = {
       j: () => step(1),
@@ -57,6 +58,7 @@
       e: actions.archive,
       Delete: actions.remove,
       "!": actions.spam,
+      z: undoLast,
       "/": () => document.getElementById("search")?.focus(),
       Escape: () => (app.link = null),
     };
@@ -95,7 +97,12 @@
 {#if app.stage !== "loading"}<TrayWarning />{/if}
 {#if app.stage === "ready"}<UpdatePopup />{/if}
 
-{#if app.toast}<div class="toast selectable" role="status">{app.toast}</div>{/if}
+{#if app.toast}
+  <div class="toast selectable" role="status">
+    {app.toast.text}
+    {#if app.toast.undo}<button title="Undo (z)" onclick={undoLast}>Undo</button>{/if}
+  </div>
+{/if}
 
 <style>
   .center { height: 100vh; display: grid; place-items: center; }
@@ -110,4 +117,5 @@
     position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%); z-index: 50; max-width: min(640px, 90vw);
     background: var(--text); color: var(--bg); padding: 9px 16px; border-radius: 9px; box-shadow: var(--shadow); font-size: 13.5px;
   }
+  .toast button { border: 0; background: none; color: inherit; font-weight: 650; text-decoration: underline; margin-left: 8px; padding: 0 4px; }
 </style>

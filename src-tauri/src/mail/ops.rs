@@ -11,7 +11,10 @@ use super::{
     parse,
 };
 use crate::{
-    db::store::{self, Account},
+    db::{
+        self,
+        store::{self, Account, PendingOp},
+    },
     state::{AppState, Event, SyncCmd},
 };
 
@@ -115,7 +118,7 @@ fn describe(op: &Op) -> String {
 }
 
 pub fn enqueue(state: &AppState, account_id: i64, op: &Op) -> Result<()> {
-    state.with_db(|conn| store::push_op(conn, account_id, &serde_json::to_string(op)?))?;
+    state.with_db(|conn| store::push_op(conn, account_id, &serde_json::to_string(op)?, 0))?;
     state.send_to_syncer(
         account_id,
         match op {
@@ -136,9 +139,9 @@ pub fn append_op(role: &str, raw: &[u8]) -> Op {
 /// Messages whose move or deletion has not reached the server yet.
 pub fn leaving(conn: &Connection, account_id: i64, from: &str) -> Result<HashSet<u32>> {
     let mut out = HashSet::new();
-    for (_, payload, _) in store::pending_ops(conn, account_id)? {
+    for pending in store::pending_ops(conn, account_id)? {
         if let Ok(Op::Move { folder, uids, .. } | Op::Expunge { folder, uids, .. }) =
-            serde_json::from_str(&payload)
+            serde_json::from_str(&pending.payload)
         {
             if folder == from {
                 out.extend(uids);
@@ -326,9 +329,16 @@ fn to_imap_error(e: anyhow::Error) -> async_imap::error::Error {
 }
 
 pub async fn run_pending(state: &AppState, account: &Account, conn: &mut Conn) -> Result<bool> {
-    let pending = state.with_db(|c| store::pending_ops(c, account.id))?;
+    let mut pending = state.with_db(|c| store::pending_ops(c, account.id))?;
+    pending.retain(|op| op.due <= db::now());
     let ran = !pending.is_empty();
-    for (id, payload, attempts) in pending {
+    for PendingOp {
+        id,
+        payload,
+        attempts,
+        ..
+    } in pending
+    {
         let Ok(op) = serde_json::from_str::<Op>(&payload) else {
             state.with_db(|c| store::finish_op(c, id))?;
             continue;
@@ -461,7 +471,9 @@ mod tests {
         for _ in 0..2 {
             client
                 .state
-                .with_db(|c| store::push_op(c, client.account.id, &serde_json::to_string(&copy)?))
+                .with_db(|c| {
+                    store::push_op(c, client.account.id, &serde_json::to_string(&copy)?, 0)
+                })
                 .unwrap();
         }
         client.state.poke(client.account.id);

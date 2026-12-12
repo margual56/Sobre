@@ -533,8 +533,13 @@ pub fn set_flag(state: Shared, ids: Vec<i64>, flag: String, on: bool) -> Cmd<()>
 }
 
 #[tauri::command]
-pub fn move_messages(state: Shared, ids: Vec<i64>, role: String) -> Cmd<()> {
-    fail(actions::move_messages(&state, &ids, &role))
+pub fn move_messages(state: Shared, ids: Vec<i64>, role: String) -> Cmd<Vec<actions::Change>> {
+    fail(actions::move_undoable(&state, &ids, &role))
+}
+
+#[tauri::command]
+pub fn undo_move(state: Shared, changes: Vec<actions::Change>) -> Cmd<()> {
+    fail(actions::undo_move(&state, &changes))
 }
 
 #[tauri::command]
