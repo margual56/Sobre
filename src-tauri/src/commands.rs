@@ -569,10 +569,13 @@ pub fn sync_now(state: Shared) -> Cmd<()> {
 }
 
 #[tauri::command]
-pub fn load_older(state: Shared, folder_id: i64) -> Cmd<()> {
-    let folder = fail(state.with_db(|c| store::folder(c, folder_id)))?.ok_or("folder not found")?;
-    state.send_to_syncer(folder.account_id, SyncCmd::LoadOlder(folder_id));
-    Ok(())
+pub async fn search_server(
+    state: Shared<'_>,
+    account_id: Option<i64>,
+    folder_id: Option<i64>,
+    text: String,
+) -> Cmd<sync::Found> {
+    fail(sync::search(state.inner(), account_id, folder_id, &text).await)
 }
 
 #[tauri::command]
@@ -949,7 +952,7 @@ pub fn get_stats(state: Shared) -> Cmd<Stats> {
         };
         const DAY: i64 = 86_400;
         let mut periods = Vec::new();
-        for (label, seconds) in [("Last 24 hours", DAY), ("Last 7 days", 7 * DAY), ("Last 30 days", 30 * DAY), ("Last 12 months", 365 * DAY)] {
+        for (label, seconds) in [("Last 24 hours", DAY), ("Last 7 days", 7 * DAY), ("Last 30 days", 30 * DAY), ("Last 2 months", 61 * DAY)] {
             periods.push(PeriodStats {
                 label,
                 received: since(RECEIVED, seconds)?,

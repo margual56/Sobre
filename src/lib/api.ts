@@ -129,6 +129,7 @@ export interface ListQuery {
   folder_id: number | null;
   role: string;
   search: string | null;
+  found: number[];
   conversations: boolean;
   offset?: number;
   limit?: number;
@@ -204,6 +205,12 @@ export type BackendEvent =
   | { type: "reset" }
   | { type: "locked" };
 
+export interface ServerMatches {
+  ids: number[];
+  more: boolean;
+  failed: string[];
+}
+
 export const api = {
   status: () => invoke<Status>("app_status"),
   createStore: (passphrase: string | null) => invoke<void>("create_store", { passphrase }),
@@ -241,7 +248,7 @@ export const api = {
   blocked: () => invoke<string[]>("list_blocked"),
   trustImages: (addr: string, trusted: boolean) => invoke<void>("trust_images", { addr, trusted }),
   syncNow: () => invoke<void>("sync_now"),
-  loadOlder: (folderId: number) => invoke<void>("load_older", { folderId }),
+  searchServer: (accountId: number | null, folderId: number | null, text: string) => invoke<ServerMatches>("search_server", { accountId, folderId, text }),
   openLink: (url: string) => invoke<void>("open_link", { url }),
 
   saveAttachment: (id: number, index: number) => invoke<string | null>("save_attachment", { id, index }),

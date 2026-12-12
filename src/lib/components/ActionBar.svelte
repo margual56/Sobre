@@ -4,7 +4,7 @@
     ShieldAlert, Star, Trash2,
   } from "@lucide/svelte";
   import { api } from "$lib/api";
-  import { actions, app, attempt, isUnread, loadMessages, selectedRow, startCompose } from "$lib/app.svelte";
+  import { actions, app, applyFilter, attempt, isUnread, selectedRow, startCompose } from "$lib/app.svelte";
   import { domainOf } from "$lib/services";
 
   const roles = [
@@ -26,7 +26,7 @@
     const v = (e.currentTarget as HTMLSelectElement).value;
     app.filter.accountId = v === "" ? null : Number(v);
     app.filter.folderId = null;
-    void loadMessages();
+    void applyFilter();
   }
   function pickFolder(e: Event) {
     const v = (e.currentTarget as HTMLSelectElement).value;
@@ -35,11 +35,11 @@
       app.filter.folderId = null;
       app.filter.role = v.slice(2);
     }
-    void loadMessages();
+    void applyFilter();
   }
   function onSearch() {
     clearTimeout(searchTimer);
-    searchTimer = setTimeout(loadMessages, 200);
+    searchTimer = setTimeout(applyFilter, 200);
   }
   function accountName(id: string) {
     return app.accounts.find((a) => a.id === Number(id))?.email ?? "account";

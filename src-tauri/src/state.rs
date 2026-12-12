@@ -1,7 +1,10 @@
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
-    sync::{atomic::AtomicBool, Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, AtomicU64},
+        Arc, Mutex,
+    },
     time::Instant,
 };
 
@@ -46,7 +49,6 @@ pub enum Event {
 pub enum SyncCmd {
     Poke,
     Flush,
-    LoadOlder(i64),
     Stop,
 }
 
@@ -65,6 +67,7 @@ pub struct AppState {
     pub verify_slots: Arc<Semaphore>,
     pub temp_files: Mutex<Vec<PathBuf>>,
     pub tray_problem: Mutex<Option<String>>,
+    pub search_turn: AtomicU64,
     pub window_busy: AtomicBool,
     pub compose_when_loaded: AtomicBool,
     demo: AtomicBool,
@@ -95,6 +98,7 @@ impl AppState {
             opened_pgp: Mutex::default(),
             pgp_turn: Default::default(),
             tray_problem: Mutex::default(),
+            search_turn: Default::default(),
             window_busy: Default::default(),
             compose_when_loaded: Default::default(),
             demo: Default::default(),

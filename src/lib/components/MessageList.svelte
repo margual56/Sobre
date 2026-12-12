@@ -1,7 +1,6 @@
 <script lang="ts">
   import { Paperclip, ShieldX, Star } from "@lucide/svelte";
-  import { api } from "$lib/api";
-  import { app, attempt, isUnread, select, showsConversations } from "$lib/app.svelte";
+  import { app, attempt, isUnread, select, showMore, showsConversations } from "$lib/app.svelte";
   import { senderLabel, shortDate } from "$lib/format";
   import Avatar from "./Avatar.svelte";
 
@@ -14,11 +13,17 @@
   const last = $derived(Math.min(app.messages.length, Math.ceil((scrollTop + height) / ROW) + 6));
   const visible = $derived(app.messages.slice(first, last));
 
-  const olderFolder = $derived.by(() => {
-    if (app.filter.search.trim()) return null;
-    if (app.filter.folderId !== null) return app.filter.folderId;
-    const matching = app.folders.filter((f) => f.role === app.filter.role && (app.filter.accountId === null || f.account_id === app.filter.accountId));
-    return matching.length === 1 ? matching[0].id : null;
+  const searching = $derived(app.filter.search.trim() !== "");
+  const inDrafts = $derived(app.filter.folderId === null && app.filter.role === "drafts");
+  const note = $derived.by(() => {
+    if (!searching) return inDrafts || !app.accounts.length ? "" : "Only the last two months are shown. Search to find older mail.";
+    if (app.searchingServer) return "Searching older mail…";
+    if (app.serverMatches?.failed.length) return `Older mail could not be searched in ${app.serverMatches.failed.join(", ")}.`;
+    return app.serverMatches?.more ? "There are more matches. Add a word to narrow the search." : "";
+  });
+
+  $effect(() => {
+    if (app.messages.length > 0 && last >= app.messages.length) void attempt(showMore);
   });
 
   $effect(() => {
@@ -32,7 +37,7 @@
 
 <div class="list" bind:this={viewport} bind:clientHeight={height} onscroll={(e) => (scrollTop = e.currentTarget.scrollTop)}>
   {#if app.messages.length === 0}
-    <p class="empty">{app.filter.search.trim() ? "No messages match." : app.accounts.length ? "Nothing here." : "Add an account to get started."}</p>
+    <p class="empty">{searching ? (app.searchingServer ? "" : "No messages match.") : app.accounts.length ? "Nothing here." : "Add an account to get started."}</p>
   {:else}
     <div style:height="{first * ROW}px"></div>
     {#each visible as m (m.id)}
@@ -53,10 +58,8 @@
       </button>
     {/each}
     <div style:height="{(app.messages.length - last) * ROW}px"></div>
-    {#if olderFolder !== null}
-      <div class="more"><button class="btn small" onclick={() => attempt(() => api.loadOlder(olderFolder!))}>Load older messages</button></div>
-    {/if}
   {/if}
+  {#if note}<p class="note">{note}</p>{/if}
 </div>
 
 <style>
@@ -84,5 +87,5 @@
   .star { color: #e0a000; display: inline-flex; }
   .star :global(svg) { fill: currentColor; }
   .clip { color: var(--faint); display: inline-flex; }
-  .more { padding: 14px; text-align: center; }
+  .note { padding: 14px; text-align: center; color: var(--faint); font-size: 12.5px; }
 </style>

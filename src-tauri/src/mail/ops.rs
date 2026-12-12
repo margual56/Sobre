@@ -1,6 +1,9 @@
+use std::collections::HashSet;
+
 use anyhow::Result;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use futures::TryStreamExt;
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
 use super::imap::{self, Conn};
@@ -58,6 +61,21 @@ pub fn append_op(role: &str, raw: &[u8]) -> Op {
         role: role.into(),
         raw: STANDARD.encode(raw),
     }
+}
+
+/// Messages whose move or deletion has not reached the server yet.
+pub fn leaving(conn: &Connection, account_id: i64, from: &str) -> Result<HashSet<u32>> {
+    let mut out = HashSet::new();
+    for (_, payload, _) in store::pending_ops(conn, account_id)? {
+        if let Ok(Op::Move { folder, uids, .. } | Op::Expunge { folder, uids }) =
+            serde_json::from_str(&payload)
+        {
+            if folder == from {
+                out.extend(uids);
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn imap_flag(flag: &str) -> &'static str {

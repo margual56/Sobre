@@ -44,6 +44,7 @@ CREATE TABLE IF NOT EXISTS messages (
     cc_json         TEXT NOT NULL DEFAULT '[]',
     reply_to        TEXT,
     date            INTEGER NOT NULL DEFAULT 0,
+    received        INTEGER NOT NULL DEFAULT 0, -- when the server got it; the Date header can lie
     size            INTEGER NOT NULL DEFAULT 0,
     seen            INTEGER NOT NULL DEFAULT 0,
     flagged         INTEGER NOT NULL DEFAULT 0,

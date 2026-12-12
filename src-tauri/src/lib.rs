@@ -233,7 +233,7 @@ pub fn run() {
             commands::list_blocked,
             commands::trust_images,
             commands::sync_now,
-            commands::load_older,
+            commands::search_server,
             commands::open_link,
             commands::save_attachment,
             commands::open_attachment,

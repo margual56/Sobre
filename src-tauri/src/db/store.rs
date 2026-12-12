@@ -205,7 +205,7 @@ pub fn clear_folder(conn: &Connection, folder_id: i64) -> Result<()> {
 }
 
 pub fn clear_downloaded(conn: &Connection, folder_id: i64) -> Result<()> {
-    let downloaded: Vec<i64> = downloaded_uids(conn, folder_id)?
+    let downloaded: Vec<i64> = downloaded_uids(conn, folder_id, i64::MIN)?
         .into_iter()
         .map(|(id, _)| id)
         .collect();
@@ -340,6 +340,9 @@ pub struct ListQuery {
     pub role: Option<String>,
     #[serde(default)]
     pub search: Option<String>,
+    /// Matches the server found in text that is not downloaded.
+    #[serde(default)]
+    pub found: Vec<i64>,
     #[serde(default)]
     pub conversations: bool,
     #[serde(default)]
@@ -348,18 +351,28 @@ pub struct ListQuery {
     pub limit: Option<u32>,
 }
 
-pub fn fts_query(text: &str) -> Option<String> {
-    let terms: Vec<String> = text
-        .split(|c: char| !c.is_alphanumeric() && c != '@' && c != '.' && c != '-' && c != '_')
+/// Older mail is only looked at when searching.
+pub fn recent_since() -> i64 {
+    super::now() - 61 * 86_400
+}
+
+pub fn search_terms(text: &str) -> Vec<&str> {
+    text.split(|c: char| !c.is_alphanumeric() && c != '@' && c != '.' && c != '-' && c != '_')
         .filter(|t| !t.is_empty())
-        .map(|t| format!("\"{}\"*", t.replace('"', "")))
+        .collect()
+}
+
+pub fn fts_query(text: &str) -> Option<String> {
+    let terms: Vec<String> = search_terms(text)
+        .iter()
+        .map(|t| format!("\"{t}\"*"))
         .collect();
     (!terms.is_empty()).then(|| terms.join(" AND "))
 }
 
 pub fn list_messages(conn: &Connection, q: &ListQuery) -> Result<Vec<MessageRow>> {
     let role = q.role.clone().unwrap_or_else(|| "inbox".into());
-    let limit = q.limit.unwrap_or(200).min(1000);
+    let limit = q.limit.unwrap_or(200);
     let fts = q.search.as_deref().and_then(fts_query);
     let sql = format!(
         "SELECT {ROW_COLS}, {THREAD_COUNTS} FROM messages m JOIN folders f ON f.id = m.folder_id
@@ -367,10 +380,12 @@ pub fn list_messages(conn: &Connection, q: &ListQuery) -> Result<Vec<MessageRow>
            AND (CASE WHEN ?2 IS NOT NULL THEN m.folder_id = ?2
                      WHEN ?5 IS NOT NULL THEN f.role NOT IN ('junk', 'trash')
                      ELSE f.role = ?3 END)
-           AND (?5 IS NULL OR m.id IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?5))
+           AND (CASE WHEN ?5 IS NULL THEN f.role = 'drafts' OR m.received >= ?8
+                     ELSE m.id IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?5)
+                          OR m.id IN (SELECT value FROM json_each(?9)) END)
            AND (?7 = 0 OR ?5 IS NOT NULL OR f.role = 'drafts' OR m.thread IS NULL OR NOT EXISTS (
                 SELECT 1 FROM messages newer WHERE newer.thread = m.thread
-                   AND newer.folder_id = m.folder_id
+                   AND newer.folder_id = m.folder_id AND newer.received >= ?8
                    AND (newer.date, newer.id) > (m.date, m.id)))
          ORDER BY m.date DESC, m.id DESC LIMIT ?4 OFFSET ?6"
     );
@@ -384,7 +399,9 @@ pub fn list_messages(conn: &Connection, q: &ListQuery) -> Result<Vec<MessageRow>
                 limit,
                 fts,
                 q.offset,
-                q.conversations
+                q.conversations,
+                recent_since(),
+                serde_json::to_string(&q.found)?
             ],
             message_row,
         )?
@@ -484,6 +501,7 @@ pub struct NewMessage<'a> {
     pub seen: bool,
     pub flagged: bool,
     pub answered: bool,
+    pub received: i64,
     pub envelope: &'a Envelope,
 }
 
@@ -507,12 +525,13 @@ pub fn insert_message(conn: &Connection, m: &NewMessage) -> Result<Option<i64>> 
     conn.execute(
         "INSERT INTO messages
             (account_id, folder_id, uid, message_id, in_reply_to, refs, subject, from_name, from_addr,
-             to_json, cc_json, reply_to, date, size, seen, flagged, answered, thread)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+             to_json, cc_json, reply_to, date, size, seen, flagged, answered, thread, received)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
         params![
             m.account_id, m.folder_id, m.uid, e.message_id, e.in_reply_to, e.references, e.subject,
             e.from.name, e.from.addr, serde_json::to_string(&e.to)?, serde_json::to_string(&e.cc)?,
-            e.reply_to, e.date, m.size, m.seen, m.flagged, m.answered, thread
+            e.reply_to, e.date, m.size, m.seen, m.flagged, m.answered, thread,
+            m.received
         ],
     )?;
     let id = conn.last_insert_rowid();
@@ -531,11 +550,12 @@ pub fn delete_messages(conn: &Connection, ids: &[i64]) -> Result<()> {
     Ok(())
 }
 
-pub fn downloaded_uids(conn: &Connection, folder_id: i64) -> Result<Vec<(i64, u32)>> {
-    let mut stmt =
-        conn.prepare("SELECT id, uid FROM messages WHERE folder_id = ?1 AND uid < ?2")?;
+pub fn downloaded_uids(conn: &Connection, folder_id: i64, since: i64) -> Result<Vec<(i64, u32)>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, uid FROM messages WHERE folder_id = ?1 AND uid < ?2 AND received >= ?3",
+    )?;
     let rows = stmt
-        .query_map(params![folder_id, LOCAL_UID], |r| {
+        .query_map(params![folder_id, LOCAL_UID, since], |r| {
             Ok((r.get(0)?, r.get(1)?))
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -586,19 +606,39 @@ pub fn body(conn: &Connection, id: i64) -> Result<Option<Vec<u8>>> {
 pub fn missing_bodies(
     conn: &Connection,
     folder_id: i64,
+    since: i64,
     max_size: u32,
     limit: u32,
 ) -> Result<Vec<(i64, u32)>> {
     let mut stmt = conn.prepare(
         "SELECT m.id, m.uid FROM messages m
-         WHERE m.folder_id = ?1 AND m.size <= ?2
+         WHERE m.folder_id = ?1 AND m.size <= ?2 AND m.received >= ?4
            AND NOT EXISTS (SELECT 1 FROM bodies b WHERE b.message_id = m.id)
          ORDER BY m.date DESC LIMIT ?3",
     )?;
     let rows = stmt
-        .query_map(params![folder_id, max_size, limit], |r| {
+        .query_map(params![folder_id, max_size, limit, since], |r| {
             Ok((r.get(0)?, r.get(1)?))
         })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(rows)
+}
+
+pub fn old_matches(
+    conn: &Connection,
+    folder_id: i64,
+    before: i64,
+    text: &str,
+) -> Result<Vec<(i64, u32)>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, uid FROM messages WHERE folder_id = ?1 AND uid < ?2 AND received < ?3
+           AND id IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?4)",
+    )?;
+    let rows = stmt
+        .query_map(
+            params![folder_id, LOCAL_UID, before, fts_query(text)],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?
         .collect::<rusqlite::Result<_>>()?;
     Ok(rows)
 }
@@ -613,8 +653,8 @@ pub fn set_auth(conn: &Connection, id: i64, verdict: &str, detail: &str) -> Resu
 
 pub fn unread_count(conn: &Connection) -> Result<i64> {
     Ok(conn.query_row(
-        "SELECT count(*) FROM messages m JOIN folders f ON f.id = m.folder_id WHERE f.role = 'inbox' AND m.seen = 0",
-        [],
+        "SELECT count(*) FROM messages m JOIN folders f ON f.id = m.folder_id WHERE f.role = 'inbox' AND m.seen = 0 AND m.received >= ?1",
+        [recent_since()],
         |r| r.get(0),
     )?)
 }
@@ -777,6 +817,7 @@ mod tests {
                 seen: false,
                 flagged: false,
                 answered: false,
+                received: crate::db::now(),
                 envelope: &envelope,
             };
             insert_message(&conn, &new).unwrap().unwrap()
@@ -883,6 +924,7 @@ mod tests {
                 seen: false,
                 flagged: false,
                 answered: false,
+                received: crate::db::now(),
                 envelope,
             }
         }
@@ -927,6 +969,33 @@ mod tests {
             .unwrap()
         };
         assert_eq!(find("pineap").len(), 1);
+
+        let old_id = insert_message(
+            &conn,
+            &NewMessage {
+                received: recent_since() - 1,
+                ..new(acc, inbox.id, 2, &env)
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            list_messages(&conn, &ListQuery::default()).unwrap().len(),
+            1
+        );
+        assert_eq!(unread_count(&conn).unwrap(), 1);
+        assert_eq!(find("cheap")[0].id, old_id);
+        let found = ListQuery {
+            search: Some("only on the server".into()),
+            found: vec![old_id],
+            ..Default::default()
+        };
+        assert_eq!(list_messages(&conn, &found).unwrap()[0].id, old_id);
+        assert_eq!(
+            old_matches(&conn, inbox.id, recent_since(), "cheap").unwrap(),
+            [(old_id, 2)]
+        );
+        delete_messages(&conn, &[old_id]).unwrap();
         assert_eq!(find("ana invoice").len(), 1);
         assert_eq!(find("pills").len(), 0);
         assert_eq!(

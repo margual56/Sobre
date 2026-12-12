@@ -1,5 +1,5 @@
 import { listen } from "@tauri-apps/api/event";
-import { api, type Theme, type Account, type BackendEvent, type Folder, type KeyMode, type MessageDetail, type MessageRow, type Stage } from "./api";
+import { api, type Theme, type Account, type BackendEvent, type Folder, type KeyMode, type MessageDetail, type MessageRow, type ServerMatches, type Stage } from "./api";
 import { errorText } from "./format";
 import { domainOf } from "./services";
 
@@ -23,6 +23,8 @@ export interface ComposeInit {
   quotesEncrypted?: boolean;
 }
 
+const PAGE = 200;
+
 export const app = $state({
   stage: "loading" as Stage,
   keyMode: null as KeyMode | null,
@@ -39,6 +41,9 @@ export const app = $state({
   detailError: "",
   loadingDetail: false,
   filter: { accountId: null as number | null, role: "inbox", folderId: null as number | null, search: "" },
+  listLimit: PAGE,
+  serverMatches: null as ServerMatches | null,
+  searchingServer: false,
   sync: {} as Record<number, { state: string; detail: string }>,
   toast: "",
   compose: null as ComposeInit | null,
@@ -133,8 +138,9 @@ export async function loadMessages() {
     folder_id: app.filter.folderId,
     role: app.filter.role,
     search: app.filter.search.trim() || null,
+    found: app.serverMatches?.ids ?? [],
     conversations: app.grouped,
-    limit: 500,
+    limit: app.listLimit,
   });
   if (token !== listToken) return;
   app.messages = rows;
@@ -146,6 +152,39 @@ export async function loadMessages() {
     else if (row.folder_role === "drafts") return open(row.id);
   }
   if (app.detail) await loadConversation(app.detail.row.id);
+}
+
+export async function showMore() {
+  if (app.messages.length < app.listLimit) return;
+  app.listLimit += PAGE;
+  await loadMessages();
+}
+
+let searchToken = 0;
+let searchTimer: ReturnType<typeof setTimeout> | undefined;
+
+async function searchServer(token: number) {
+  const { accountId, folderId, search } = app.filter;
+  try {
+    const matches = await api.searchServer(accountId, folderId, search.trim());
+    if (token !== searchToken) return;
+    app.serverMatches = matches;
+    await loadMessages();
+  } catch (e) {
+    if (token === searchToken) toast(errorText(e));
+  } finally {
+    if (token === searchToken) app.searchingServer = false;
+  }
+}
+
+export async function applyFilter() {
+  const token = ++searchToken;
+  clearTimeout(searchTimer);
+  app.listLimit = PAGE;
+  app.serverMatches = null;
+  app.searchingServer = app.filter.search.trim().length > 2 && !app.demo;
+  if (app.searchingServer) searchTimer = setTimeout(() => searchServer(token), 600);
+  await loadMessages();
 }
 
 async function loadConversation(id: number) {
@@ -359,6 +398,9 @@ export async function startListening() {
         app.dialog = null;
         app.sync = {};
         app.filter = { accountId: null, role: "inbox", folderId: null, search: "" };
+        searchToken++;
+        app.serverMatches = null;
+        app.searchingServer = false;
         void refreshStatus();
         break;
       case "locked":

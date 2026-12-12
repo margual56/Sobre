@@ -56,6 +56,7 @@ pub struct Conn {
     pub can_move: bool,
     pub can_idle: bool,
     pub is_gmail: bool,
+    pub can_send_literals: bool,
 }
 
 pub async fn connect(host: &str, port: u16, user: &str, login: &Login) -> Result<Conn> {
@@ -97,6 +98,7 @@ pub async fn connect(host: &str, port: u16, user: &str, login: &Login) -> Result
         can_move: caps.has_str("MOVE"),
         can_idle: caps.has_str("IDLE"),
         is_gmail: caps.has_str("X-GM-EXT-1"),
+        can_send_literals: caps.has_str("LITERAL+") || caps.has_str("LITERAL-"),
         session,
     })
 }
@@ -129,6 +131,26 @@ pub fn listing_query(is_gmail: bool, role: &str) -> &'static str {
     } else {
         "ALL"
     }
+}
+
+pub fn since_query(since: i64) -> String {
+    // SINCE compares whole days in the server's time zone.
+    let day = chrono::DateTime::from_timestamp(since - 86_400, 0).unwrap_or_default();
+    format!("SINCE {}", day.format("%d-%b-%Y"))
+}
+
+pub fn text_query(terms: &[&str], can_send_literals: bool) -> String {
+    terms
+        .iter()
+        .map(|term| {
+            if can_send_literals && !term.is_ascii() {
+                format!("TEXT {{{}+}}\r\n{term}", term.len())
+            } else {
+                format!("TEXT \"{term}\"")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 pub async fn list_folders(conn: &mut Conn) -> Result<Vec<(String, String)>> {
@@ -268,6 +290,17 @@ mod tests {
         assert_eq!(uid_set(&[3, 5, 9]), "3,5,9");
         assert_eq!(uid_set(&[12, 3, 2, 1, 11, 7]), "1:3,7,11:12");
         assert_eq!(uid_set(&[]), "");
+    }
+
+    #[test]
+    fn search_queries() {
+        assert_eq!(since_query(1_797_087_252), "SINCE 11-Dec-2026");
+        assert_eq!(
+            text_query(&["ana", "a@b.c"], true),
+            "TEXT \"ana\" TEXT \"a@b.c\""
+        );
+        assert_eq!(text_query(&["año"], true), "TEXT {4+}\r\naño");
+        assert_eq!(text_query(&["año"], false), "TEXT \"año\"");
     }
 
     #[test]

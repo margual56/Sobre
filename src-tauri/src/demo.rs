@@ -287,6 +287,7 @@ pub fn seed(conn: &Connection) -> Result<()> {
             seen: s.seen,
             flagged: s.flagged,
             answered: s.answered,
+            received: envelope.date,
             envelope: &envelope,
         };
         let Some(id) = store::insert_message(conn, &new)? else {

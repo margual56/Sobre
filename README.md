@@ -48,6 +48,8 @@ Just curious? You can [try it without signing in](#try-it-without-signing-in).
   your own. You can turn this off in Settings.
 - **Several accounts in one inbox**, with search, and a switcher for accounts
   and folders.
+- **Only recent mail is kept in view:** the last two months. Searching also looks
+  through older mail on the server.
 - **Works with any IMAP provider.** Server settings are found from your address.
 - **PGP:** sign, encrypt and read encrypted mail with your GnuPG keys.
 - **Reads HTML, markdown and plain text**, picking the right one per message.

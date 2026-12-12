@@ -9,6 +9,7 @@ use super::{
 };
 use crate::{
     db::{
+        self,
         store::{self, Account, NewMessage},
         threads,
     },
@@ -72,6 +73,7 @@ pub fn save(
         seen: true,
         flagged: false,
         answered: false,
+        received: db::now(),
         envelope: &envelope,
     };
     if let Some(id) = store::insert_message(conn, &new)? {
