@@ -128,6 +128,14 @@ pub fn next_due(conn: &Connection) -> Result<Option<i64>> {
     )?)
 }
 
+pub fn any_failed(conn: &Connection) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM outbox WHERE stage = 'failed')",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
 pub fn get(conn: &Connection, id: i64) -> Result<Option<Letter>> {
     Ok(conn
         .query_row(
@@ -138,15 +146,12 @@ pub fn get(conn: &Connection, id: i64) -> Result<Option<Letter>> {
         .optional()?)
 }
 
-/// Gives the letter back unless it is already being sent.
-pub fn withdraw(conn: &Connection, id: i64) -> Result<Option<Letter>> {
-    Ok(conn
-        .query_row(
-            &format!("DELETE FROM outbox WHERE id = ?1 AND stage != 'sending' RETURNING {LETTER}"),
-            [id],
-            letter,
-        )
-        .optional()?)
+/// Returns whether it was removed; it is not while it is being sent.
+pub fn withdraw(conn: &Connection, id: i64) -> Result<bool> {
+    Ok(conn.execute(
+        "DELETE FROM outbox WHERE id = ?1 AND stage != 'sending'",
+        [id],
+    )? > 0)
 }
 
 pub fn remove(conn: &Connection, id: i64) -> Result<()> {

@@ -17,7 +17,7 @@ use super::sync;
 use crate::{
     accounts::secrets,
     db::{
-        key, now,
+        self, key, now,
         store::{self, Account, ListQuery, MessageRow},
     },
     state::{AppState, Event},
@@ -476,10 +476,7 @@ pub struct Client {
 
 impl Client {
     pub fn new(server: &FakeServer) -> Self {
-        let dir = std::env::temp_dir().join(format!(
-            "sobre-test-{}",
-            key::to_hex(&key::random_bytes::<6>())
-        ));
+        let dir = db::temp_dir("client");
         let state = Arc::new(AppState::new(dir.clone()).unwrap());
         state.create_with_passphrase("only for tests").unwrap();
         let events: Arc<Mutex<Vec<Event>>> = Arc::default();

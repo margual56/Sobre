@@ -1,17 +1,15 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{atomic::Ordering, Arc},
+    sync::Arc,
     time::Duration,
 };
 
 use anyhow::{bail, Result};
-use serde::{Deserialize, Serialize};
 
 use crate::{
     db::{
         self,
         store::{self, MessageRow},
-        undo,
     },
     mail::{
         drafts,
@@ -101,56 +99,47 @@ pub fn move_messages(state: &AppState, ids: &[i64], role: &str) -> Result<()> {
     Ok(())
 }
 
-const UNDO_SECONDS: i64 = if cfg!(test) { 2 } else { 10 };
+pub const UNDO_SECONDS: i64 = if cfg!(test) { 2 } else { 10 };
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Change {
-    id: i64,
-    account_id: i64,
-}
-
-fn poke_for(state: &AppState, changes: &[Change]) {
-    let accounts: BTreeSet<i64> = changes.iter().map(|c| c.account_id).collect();
+fn poke_for(state: &AppState, changes: &[i64]) {
+    let accounts: BTreeSet<i64> = changes
+        .iter()
+        .filter_map(|id| state.with_db(|c| store::op_account(c, *id)).ok()?)
+        .collect();
     for account_id in accounts {
         state.poke(account_id);
     }
 }
 
 /// Returns what `undo_move` needs.
-pub fn move_undoable(state: &Arc<AppState>, ids: &[i64], role: &str) -> Result<Vec<Change>> {
-    state.with_db(|c| undo::remember(c, ids))?;
+pub fn move_undoable(state: &Arc<AppState>, ids: &[i64], role: &str) -> Result<Vec<i64>> {
     let changes = queue_move(state, ids, role, db::now() + UNDO_SECONDS)?;
-    let turn = state.undo_turn.fetch_add(1, Ordering::Relaxed) + 1;
     let (state, made) = (state.clone(), changes.clone());
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_secs(UNDO_SECONDS as u64)).await;
-        if state.undo_turn.load(Ordering::Relaxed) == turn {
-            state.with_db(undo::forget).ok();
-        }
         poke_for(&state, &made);
     });
     Ok(changes)
 }
 
-pub fn undo_move(state: &AppState, changes: &[Change]) -> Result<()> {
-    state.with_db(|c| {
+pub fn undo_move(state: &AppState, changes: &[i64]) -> Result<()> {
+    let accounts = state.with_db(|c| {
         let tx = c.unchecked_transaction()?;
-        for change in changes {
-            if !store::cancel_op(c, change.id)? {
+        let mut accounts = Vec::new();
+        for id in changes {
+            let Some(account_id) = store::cancel_op(c, *id)? else {
                 bail!("it is too late to undo this");
-            }
+            };
+            accounts.push(account_id);
         }
-        undo::restore(c)?;
         tx.commit()?;
-        Ok(())
+        Ok(accounts)
     })?;
-    // Fetches what could not be restored.
-    poke_for(state, changes);
-    changed(state, changes.iter().map(|c| c.account_id));
+    changed(state, accounts);
     Ok(())
 }
 
-fn queue_move(state: &AppState, ids: &[i64], role: &str, due: i64) -> Result<Vec<Change>> {
+fn queue_move(state: &AppState, ids: &[i64], role: &str, due: i64) -> Result<Vec<i64>> {
     let mut changes = Vec::new();
     if !matches!(role, "trash" | "junk" | "archive" | "inbox") {
         bail!("cannot move to {role}");
@@ -199,13 +188,10 @@ fn queue_move(state: &AppState, ids: &[i64], role: &str, due: i64) -> Result<Vec
         let local: Vec<i64> = rows.iter().map(|r| r.id).collect();
         changes.push(state.with_db(|c| {
             let tx = c.unchecked_transaction()?;
-            store::delete_messages(c, &local)?;
-            let id = store::push_op(c, *account_id, &serde_json::to_string(&op)?, due)?;
+            let id = ops::push(c, *account_id, &op, due)?;
+            store::set_leaving(c, &local, id)?;
             tx.commit()?;
-            Ok(Change {
-                id,
-                account_id: *account_id,
-            })
+            Ok(id)
         })?);
     }
     changed(state, groups.keys().map(|(a, _)| *a));
@@ -231,7 +217,7 @@ pub fn block_sender(state: &AppState, pattern: &str) -> Result<String> {
     let ids = state.with_db(|c| {
         store::block(c, &pattern)?;
         let mut stmt = c.prepare(
-            "SELECT m.id, m.from_addr FROM messages m JOIN folders f ON f.id = m.folder_id WHERE f.role = 'inbox'",
+            "SELECT m.id, m.from_addr FROM visible_messages m JOIN folders f ON f.id = m.folder_id WHERE f.role = 'inbox'",
         )?;
         let rows: Vec<(i64, String)> = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
         Ok(rows.into_iter().filter(|(_, addr)| blocklist::is_blocked(&[pattern.as_str()], addr)).map(|(id, _)| id).collect::<Vec<_>>())
@@ -289,7 +275,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn undoing_works_when_new_mail_took_the_place() {
+    async fn undoing_works_after_new_mail() {
         let server = FakeServer::start().await;
         server.deliver("moved");
         let client = Client::new(&server);
@@ -300,10 +286,7 @@ mod tests {
         client
             .until("new mail", || client.subjects("inbox") == ["new"])
             .await;
-        assert_eq!(client.list("inbox")[0].id, id);
         undo_move(&client.state, &changes).unwrap();
-        client
-            .until("both", || client.subjects("inbox").len() == 2)
-            .await;
+        assert_eq!(client.subjects("inbox"), ["new", "moved"]);
     }
 }

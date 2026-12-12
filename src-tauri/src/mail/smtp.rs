@@ -38,8 +38,6 @@ pub struct Draft {
     #[serde(default)]
     pub attachments: Vec<String>,
     #[serde(default)]
-    pub reply_to_id: Option<i64>,
-    #[serde(default)]
     pub draft_id: Option<String>,
     #[serde(default)]
     pub sign: bool,
@@ -286,6 +284,17 @@ pub enum Failure {
     Unknown(String),
 }
 
+fn failure(error: lettre::transport::smtp::Error, otherwise: fn(String) -> Failure) -> Failure {
+    let why = error.to_string();
+    if error.is_permanent() || error.is_client() {
+        Failure::Refused(why)
+    } else if error.is_transient() {
+        Failure::NotSent(why)
+    } else {
+        otherwise(why)
+    }
+}
+
 pub async fn deliver(
     account: &Account,
     login: &Login,
@@ -303,19 +312,15 @@ pub async fn deliver(
     let transport = transport(account, login).map_err(|e| refused(&e))?;
 
     // Signing in first tells a message that never left from one that may have.
-    if let Err(e) = transport.test_connection().await {
-        return Err(if e.is_permanent() || e.is_client() {
-            Failure::Refused(e.to_string())
-        } else {
-            Failure::NotSent(e.to_string())
-        });
-    }
-    match transport.send_raw(&envelope, raw).await {
-        Ok(_) => Ok(()),
-        Err(e) if e.is_permanent() || e.is_client() => Err(Failure::Refused(e.to_string())),
-        Err(e) if e.is_transient() => Err(Failure::NotSent(e.to_string())),
-        Err(e) => Err(Failure::Unknown(e.to_string())),
-    }
+    transport
+        .test_connection()
+        .await
+        .map_err(|e| failure(e, Failure::NotSent))?;
+    transport
+        .send_raw(&envelope, raw)
+        .await
+        .map(drop)
+        .map_err(|e| failure(e, Failure::Unknown))
 }
 
 #[cfg(test)]

@@ -55,6 +55,7 @@ CREATE TABLE IF NOT EXISTS messages (
     auth_verdict    TEXT,                    -- verified | unverified | failed
     auth_detail     TEXT,                    -- JSON report
     thread          INTEGER,                 -- shared by the messages of a conversation
+    leaving         INTEGER,                 -- the pending op that moves or deletes it
     UNIQUE (folder_id, uid)
 );
 CREATE INDEX IF NOT EXISTS messages_by_folder_date ON messages (folder_id, date DESC);
@@ -103,12 +104,12 @@ CREATE TABLE IF NOT EXISTS outbox (
     subject    TEXT NOT NULL,
     draft      TEXT NOT NULL,                -- JSON-encoded mail::smtp::Draft, to edit it again
     recipients TEXT NOT NULL,                -- JSON; the message does not name the Bcc ones
-    raw        BLOB NOT NULL,
     stage      TEXT NOT NULL DEFAULT 'waiting', -- waiting | sending | failed
     due        INTEGER NOT NULL,
     attempts   INTEGER NOT NULL DEFAULT 0,
     error      TEXT NOT NULL DEFAULT '',
-    created_at INTEGER NOT NULL
+    created_at INTEGER NOT NULL,
+    raw        BLOB NOT NULL                 -- last, so that the rest is read without it
 );
 
 CREATE TABLE IF NOT EXISTS icon_cache (

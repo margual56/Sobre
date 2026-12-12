@@ -50,6 +50,7 @@ pub enum Event {
     Queued {
         id: i64,
     },
+    StuckChanged,
     OutboxChanged,
     NotSent {
         error: String,
@@ -84,7 +85,6 @@ pub struct AppState {
     pub tray_problem: Mutex<Option<String>>,
     pub troubles: Mutex<HashMap<i64, String>>,
     pub search_turn: AtomicU64,
-    pub undo_turn: AtomicU64,
     pub outbox_changed: Notify,
     /// The text of encrypted mail in the outbox, to edit it again.
     pub outgoing_secrets: Mutex<HashMap<i64, String>>,
@@ -119,7 +119,6 @@ impl AppState {
             tray_problem: Mutex::default(),
             troubles: Mutex::default(),
             search_turn: Default::default(),
-            undo_turn: Default::default(),
             outbox_changed: Notify::new(),
             outgoing_secrets: Mutex::default(),
             window_busy: Default::default(),

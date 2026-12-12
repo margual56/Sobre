@@ -71,6 +71,12 @@ pub(crate) fn allow_navigation(app: &AppHandle, token: &str, url: &url::Url) -> 
     }
 }
 
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> anyhow::Result<T> {
+    tokio::task::spawn_blocking(work).await?
+}
+
 /// The problem the tray shows, if any.
 #[derive(Default)]
 struct TrayProblem(Mutex<Option<String>>);
@@ -85,14 +91,10 @@ fn current_problem(state: &AppState) -> Option<String> {
         }
         _ => return Some(format!("No mail from {} accounts", troubles.len())),
     }
-    let outgoing = state.with_db(db::outbox::list).ok()?;
-    if outgoing
-        .iter()
-        .any(|m| m.stage == db::outbox::Stage::Failed)
-    {
+    if state.with_db(db::outbox::any_failed).ok()? {
         return Some("A message was not sent".into());
     }
-    match state.with_db(db::store::stuck_ops).ok()?.len() {
+    match state.with_db(db::store::stuck_count).ok()? {
         0 => None,
         1 => Some("A change did not reach the server".into()),
         n => Some(format!("{n} changes did not reach the server")),
@@ -240,6 +242,7 @@ fn on_event(app: &AppHandle, state: &AppState, event: Event) {
     }
     if let Event::MailChanged { .. }
     | Event::Trouble { .. }
+    | Event::StuckChanged
     | Event::OutboxChanged
     | Event::NotSent { .. }
     | Event::Locked

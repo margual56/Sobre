@@ -13,6 +13,13 @@ pub struct ServerConfig {
     pub source: String,
 }
 
+pub fn is_gmail(imap_host: &str) -> bool {
+    matches!(
+        host_tail(imap_host).as_str(),
+        "gmail.com" | "googlemail.com"
+    )
+}
+
 fn config(
     imap: &str,
     smtp: &str,
@@ -130,7 +137,7 @@ pub fn parse_autoconfig(xml: &str) -> Option<ServerConfig> {
     }
     let (smtp_host, smtp_port, smtp_starttls) = smtp?;
     let oauth_provider = match host_tail(&imap_host).as_str() {
-        "gmail.com" | "googlemail.com" => Some("google".to_string()),
+        _ if is_gmail(&imap_host) => Some("google".to_string()),
         "office365.com" | "outlook.com" => Some("microsoft".to_string()),
         _ => None,
     };

@@ -4,19 +4,17 @@ use anyhow::{anyhow, bail, Result};
 
 use super::{drafts, ops, parse, smtp};
 use crate::{
-    accounts::{self, SignInRejected},
-    actions,
+    accounts::{self, discovery::is_gmail, SignInRejected},
+    actions, blocking,
     db::{
         now,
         outbox::{self, Letter, Stage},
-        store,
+        store, threads,
     },
     pgp::{self, Gpg},
-    render::sanitize::host_tail,
     state::{AppState, Event},
 };
 
-const UNDO_SECONDS: i64 = if cfg!(test) { 1 } else { 10 };
 const LONGEST_WAIT: i64 = 30 * 60;
 const QUIT_WITHIN: Duration = Duration::from_secs(20);
 
@@ -26,12 +24,12 @@ pub async fn add(state: &Arc<AppState>, draft: smtp::Draft) -> Result<i64> {
         .with_db(|c| store::account(c, draft.account_id))?
         .ok_or_else(|| anyhow!("pick an account to send from"))?;
     let outgoing = draft.clone();
-    let message = tokio::task::spawn_blocking(move || {
+    let message = blocking(move || {
         let gpg = Gpg::default();
         let protection = gpg.protection(&account.email, &outgoing)?;
         smtp::build_protected(&account, &outgoing, &gpg, &protection)
     })
-    .await??;
+    .await?;
     let recipients: Vec<String> = message
         .envelope()
         .to()
@@ -51,7 +49,7 @@ pub async fn add(state: &Arc<AppState>, draft: smtp::Draft) -> Result<i64> {
             &serde_json::to_string(&stored)?,
             &recipients,
             &message.formatted(),
-            now() + UNDO_SECONDS,
+            now() + actions::UNDO_SECONDS,
         )
     })?;
     if draft.encrypt {
@@ -83,9 +81,9 @@ pub async fn withdraw(state: &Arc<AppState>, id: i64) -> Result<(smtp::Draft, Le
             None => decrypted_body(state, &letter).await?,
         };
     }
-    let letter = state
-        .with_db(|c| outbox::withdraw(c, id))?
-        .ok_or_else(too_late)?;
+    if !state.with_db(|c| outbox::withdraw(c, id))? {
+        return Err(too_late());
+    }
     state.outgoing_secrets.lock().unwrap().remove(&id);
     state.emit(Event::OutboxChanged);
     Ok((draft, letter))
@@ -93,11 +91,7 @@ pub async fn withdraw(state: &Arc<AppState>, id: i64) -> Result<(smtp::Draft, Le
 
 async fn decrypted_body(state: &Arc<AppState>, letter: &Letter) -> Result<String> {
     let opened = pgp::readable(state, letter.raw.clone()).await?;
-    if let Some(error) = opened.info.as_ref().and_then(|i| i.error.clone()) {
-        bail!(error);
-    }
-    let msg = parse::parse(&opened.raw).ok_or_else(|| anyhow!("unreadable message"))?;
-    Ok(parse::any_text(&msg).replace("\r\n", "\n"))
+    Ok(parse::any_text(&opened.message()?).replace("\r\n", "\n"))
 }
 
 pub fn send_now(state: &AppState, id: i64) -> Result<()> {
@@ -202,18 +196,14 @@ fn after_sending(state: &Arc<AppState>, letter: &Letter) -> Result<()> {
         bail!("the account was removed");
     };
     // Gmail files sent mail by itself; everyone else needs a copy uploaded.
-    let is_gmail = matches!(
-        host_tail(&account.imap_host).as_str(),
-        "gmail.com" | "googlemail.com"
-    );
     let has_folder = state
         .with_db(|c| store::folder_by_role(c, account.id, "sent"))?
         .is_some();
-    if !is_gmail && has_folder {
+    if !is_gmail(&account.imap_host) && has_folder {
         ops::enqueue(state, account.id, &ops::append_op("sent", &letter.raw))?;
     }
-    if let Some(id) = &draft.in_reply_to {
-        let id = id.trim_matches(['<', '>']);
+    let replied_to = draft.in_reply_to.unwrap_or_default();
+    if let Some(id) = threads::message_ids(&replied_to).next() {
         let answered = state.with_db(|c| store::find_by_message_id(c, account.id, None, id))?;
         let ids: Vec<i64> = answered.into_iter().map(|(id, _)| id).collect();
         actions::set_flag(state, &ids, "answered", true)?;

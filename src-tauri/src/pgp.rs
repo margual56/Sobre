@@ -129,6 +129,16 @@ pub struct Opened {
     pub info: Option<Info>,
 }
 
+impl Opened {
+    /// Fails if the message could not be decrypted.
+    pub fn message(&self) -> Result<mail_parser::Message<'_>> {
+        if let Some(error) = self.info.as_ref().and_then(|i| i.error.clone()) {
+            bail!(error);
+        }
+        parse::parse(&self.raw).ok_or_else(|| anyhow!("message cannot be parsed"))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Recipient {
     pub fingerprint: String,

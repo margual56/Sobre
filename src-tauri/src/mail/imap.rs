@@ -56,6 +56,10 @@ pub struct Conn {
 
 pub type InboxSize = (u32, Option<u32>);
 
+pub fn renumbered(known: Option<i64>, mailbox: &Mailbox) -> bool {
+    known.is_some() && known != mailbox.uid_validity.map(i64::from)
+}
+
 pub fn size(mailbox: &Mailbox) -> InboxSize {
     (mailbox.exists, mailbox.uid_next)
 }

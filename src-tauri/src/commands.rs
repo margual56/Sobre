@@ -12,7 +12,7 @@ use tauri_plugin_opener::OpenerExt as _;
 
 use crate::{
     accounts::{self, discovery::ServerConfig, oauth, secrets, Login},
-    actions,
+    actions, blocking,
     db::{
         self,
         key::{self, KeyConfig, KeyMode},
@@ -23,7 +23,7 @@ use crate::{
     pgp::{self, Gpg},
     private_file,
     render::{protocol, sanitize::ORIGIN, RenderKind, View},
-    state::{AppState, SyncCmd},
+    state::{AppState, Event, SyncCmd},
     trust::auth::AuthReport,
 };
 
@@ -318,8 +318,8 @@ pub fn get_conversation(state: Shared, id: i64) -> Cmd<Vec<MessageRow>> {
 }
 
 #[tauri::command]
-pub fn conversation_ids(state: Shared, id: i64) -> Cmd<Vec<i64>> {
-    fail(state.with_db(|c| store::conversation_in_folder(c, id)))
+pub fn conversation_ids(state: Shared, ids: Vec<i64>) -> Cmd<Vec<i64>> {
+    fail(state.with_db(|c| store::conversations_in_folder(c, &ids)))
 }
 
 #[tauri::command]
@@ -533,12 +533,12 @@ pub fn set_flag(state: Shared, ids: Vec<i64>, flag: String, on: bool) -> Cmd<()>
 }
 
 #[tauri::command]
-pub fn move_messages(state: Shared, ids: Vec<i64>, role: String) -> Cmd<Vec<actions::Change>> {
+pub fn move_messages(state: Shared, ids: Vec<i64>, role: String) -> Cmd<Vec<i64>> {
     fail(actions::move_undoable(&state, &ids, &role))
 }
 
 #[tauri::command]
-pub fn undo_move(state: Shared, changes: Vec<actions::Change>) -> Cmd<()> {
+pub fn undo_move(state: Shared, changes: Vec<i64>) -> Cmd<()> {
     fail(actions::undo_move(&state, &changes))
 }
 
@@ -591,12 +591,15 @@ pub fn retry_change(state: Shared, id: i64) -> Cmd<()> {
     if let Some(account_id) = fail(state.with_db(|c| store::retry_op(c, id)))? {
         state.poke(account_id);
     }
+    state.emit(Event::StuckChanged);
     Ok(())
 }
 
 #[tauri::command]
 pub fn dismiss_change(state: Shared, id: i64) -> Cmd<()> {
-    fail(state.with_db(|c| store::finish_op(c, id)))
+    fail(state.with_db(|c| store::finish_op(c, id)))?;
+    state.emit(Event::StuckChanged);
+    Ok(())
 }
 
 #[tauri::command]
@@ -704,12 +707,6 @@ pub async fn pick_files(app: AppHandle) -> Cmd<Vec<String>> {
         .filter_map(|p| p.into_path().ok())
         .map(|p| p.display().to_string())
         .collect())
-}
-
-async fn blocking<T: Send + 'static>(
-    work: impl FnOnce() -> Result<T> + Send + 'static,
-) -> Result<T> {
-    tokio::task::spawn_blocking(work).await?
 }
 
 #[tauri::command]
@@ -841,12 +838,8 @@ pub async fn open_draft(state: Shared<'_>, id: i64) -> Cmd<drafts::Saved> {
             let row = state
                 .with_db(|c| store::message(c, id))?
                 .ok_or_else(|| anyhow!("message not found"))?;
-            if let Some(error) = opened.info.as_ref().and_then(|i| i.error.clone()) {
-                bail!(error);
-            }
-            let msg = parse::parse(&opened.raw).ok_or_else(|| anyhow!("unreadable draft"))?;
-            let files = extract_attachments(&state, &msg)?;
-            state.with_db(|c| drafts::load(c, row.account_id, &opened.raw, files))
+            let files = extract_attachments(&state, &opened.message()?)?;
+            drafts::load(row.account_id, &opened.raw, files)
         }
         .await,
     )
@@ -873,28 +866,26 @@ pub fn send_now(state: Shared, id: i64) -> Cmd<()> {
 #[derive(Serialize)]
 pub struct Withdrawn {
     draft: smtp::Draft,
-    lost_files: Vec<String>,
+    files_lost: bool,
 }
 
 #[tauri::command]
 pub async fn withdraw_message(state: Shared<'_>, id: i64) -> Cmd<Withdrawn> {
     let (mut draft, letter) = fail(outbox::withdraw(state.inner(), id).await)?;
-    let (kept, lost): (Vec<String>, Vec<String>) = std::mem::take(&mut draft.attachments)
-        .into_iter()
-        .partition(|path| std::path::Path::new(path).is_file());
-    // The files of a reopened draft were temporary, but the message has a copy.
-    let recovered = if lost.is_empty() || draft.encrypt {
-        None
-    } else {
-        parse::parse(&letter.raw).and_then(|msg| extract_attachments(&state, &msg).ok())
-    };
-    let lost_files = if recovered.is_some() {
-        Vec::new()
-    } else {
-        lost
-    };
-    draft.attachments = recovered.unwrap_or(kept);
-    Ok(Withdrawn { draft, lost_files })
+    let exists = |path: &String| std::path::Path::new(path).is_file();
+    let mut files_lost = !draft.attachments.iter().all(exists);
+    if files_lost {
+        // The files of a reopened draft were temporary, but the message has a copy.
+        let copies = parse::parse(&letter.raw)
+            .filter(|_| !draft.encrypt)
+            .and_then(|msg| extract_attachments(&state, &msg).ok());
+        files_lost = copies.is_none();
+        match copies {
+            Some(files) => draft.attachments = files,
+            None => draft.attachments.retain(exists),
+        }
+    }
+    Ok(Withdrawn { draft, files_lost })
 }
 
 #[tauri::command]
@@ -971,7 +962,7 @@ pub fn get_stats(state: Shared) -> Cmd<Stats> {
         let one = |sql: &str| -> Result<i64> { Ok(c.query_row(sql, [], |r| r.get::<_, Option<i64>>(0))?.unwrap_or(0)) };
         let since = |role_filter: &str, seconds: i64| -> Result<i64> {
             Ok(c.query_row(
-                &format!("SELECT count(*) FROM messages m JOIN folders f ON f.id = m.folder_id WHERE {role_filter} AND m.date >= ?1"),
+                &format!("SELECT count(*) FROM visible_messages m JOIN folders f ON f.id = m.folder_id WHERE {role_filter} AND m.date >= ?1"),
                 [db::now() - seconds],
                 |r| r.get(0),
             )?)
@@ -987,24 +978,24 @@ pub fn get_stats(state: Shared) -> Cmd<Stats> {
             });
         }
         let mut stmt = c.prepare(&format!(
-            "SELECT m.from_addr, max(m.from_name), count(*) AS n FROM messages m JOIN folders f ON f.id = m.folder_id
+            "SELECT m.from_addr, max(m.from_name), count(*) AS n FROM visible_messages m JOIN folders f ON f.id = m.folder_id
              WHERE {RECEIVED} AND m.date >= ?1 AND m.from_addr != '' GROUP BY m.from_addr ORDER BY n DESC LIMIT 8"
         ))?;
         let top_senders = stmt.query_map([db::now() - 30 * DAY], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
         let mut stmt = c.prepare(&format!(
-            "SELECT coalesce(m.auth_verdict, 'not checked'), count(*) FROM messages m JOIN folders f ON f.id = m.folder_id
+            "SELECT coalesce(m.auth_verdict, 'not checked'), count(*) FROM visible_messages m JOIN folders f ON f.id = m.folder_id
              WHERE {RECEIVED} GROUP BY 1 ORDER BY 2 DESC"
         ))?;
         let verdicts = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
         let mut stmt = c.prepare(
-            "SELECT a.email, (SELECT count(*) FROM messages m WHERE m.account_id = a.id) FROM accounts a ORDER BY a.id",
+            "SELECT a.email, (SELECT count(*) FROM visible_messages m WHERE m.account_id = a.id) FROM accounts a ORDER BY a.id",
         )?;
         let accounts = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
 
         Ok(Stats {
             version: env!("CARGO_PKG_VERSION"),
             disk_bytes: disk_bytes(&state),
-            messages: one("SELECT count(*) FROM messages")?,
+            messages: one("SELECT count(*) FROM visible_messages")?,
             unread: store::unread_count(c)?,
             downloaded: one("SELECT count(*) FROM bodies")?,
             mail_bytes: one("SELECT sum(length(raw)) FROM bodies")?,

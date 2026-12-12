@@ -11,7 +11,6 @@ export interface ComposeInit {
   body: string;
   inReplyTo: string | null;
   references: string | null;
-  replyToId: number | null;
   bcc?: string;
   quote?: string;
   markdown?: boolean;
@@ -137,21 +136,18 @@ export async function refreshStatus() {
   }
 }
 
-export async function refreshUnfinished() {
-  app.stuck = await api.stuckChanges();
-  app.outbox = await api.outbox();
-}
+const refreshOutbox = async () => (app.outbox = await api.outbox());
+const refreshStuck = async () => (app.stuck = await api.stuckChanges());
 
 async function refreshLists() {
   app.folders = await api.folders();
-  await refreshUnfinished();
   await loadMessages();
 }
 
 export async function loadEverything() {
   app.accounts = await api.accounts();
   app.troubles = await api.troubles();
-  await refreshLists();
+  await Promise.all([refreshLists(), refreshOutbox(), refreshStuck()]);
   if (app.accounts.length === 0 && app.dialog === null) app.dialog = "account";
 }
 
@@ -290,8 +286,8 @@ export const isUnread = (row: MessageRow) => !row.seen || (showsConversations() 
 export const showsConversations = () => app.grouped && !app.filter.search.trim();
 
 async function targets(rows: MessageRow[]): Promise<number[]> {
-  if (!showsConversations()) return rows.map((r) => r.id);
-  return (await Promise.all(rows.map((r) => api.conversationIds(r.id)))).flat();
+  const ids = rows.map((r) => r.id);
+  return showsConversations() ? api.conversationIds(ids) : ids;
 }
 
 export function selectedRow(): MessageRow | null {
@@ -411,7 +407,7 @@ export async function startCompose(kind: "new" | "reply" | "replyAll" | "forward
   const detail = app.detail;
   if (kind === "new" || !detail) {
     const accountId = app.filter.accountId ?? app.accounts[0]?.id ?? null;
-    app.compose = { accountId, to: "", cc: "", subject: "", body: "", quote: "", inReplyTo: null, references: null, replyToId: null };
+    app.compose = { accountId, to: "", cc: "", subject: "", body: "", quote: "", inReplyTo: null, references: null };
     return;
   }
   const { row, extra } = detail;
@@ -424,7 +420,7 @@ export async function startCompose(kind: "new" | "reply" | "replyAll" | "forward
 
   if (kind === "forward") {
     const header = `---------- Forwarded message ----------\nFrom: ${who}\nDate: ${when}\nSubject: ${row.subject}\nTo: ${extra.to.map((c) => c.addr).join(", ")}\n\n`;
-    app.compose = { accountId: row.account_id, to: "", cc: "", subject: `Fwd: ${bare}`, body: "", quote: `\n\n${header}${text}`, inReplyTo: null, references: null, replyToId: null, ...secrecy };
+    app.compose = { accountId: row.account_id, to: "", cc: "", subject: `Fwd: ${bare}`, body: "", quote: `\n\n${header}${text}`, inReplyTo: null, references: null, ...secrecy };
     return;
   }
   const mine = ownAddresses();
@@ -439,7 +435,6 @@ export async function startCompose(kind: "new" | "reply" | "replyAll" | "forward
     quote: `\n\nOn ${when}, ${who} wrote:\n${quoted(text)}\n`,
     inReplyTo: extra.message_id,
     references: extra.references,
-    replyToId: row.id,
     ...secrecy,
   };
 }
@@ -450,7 +445,7 @@ export async function editDraft(id: number) {
 }
 
 export async function editOutgoing(id: number) {
-  const { draft, lost_files } = await api.withdraw(id);
+  const { draft, files_lost } = await api.withdraw(id);
   const init: ComposeInit = {
     accountId: draft.account_id,
     to: draft.to.join(", "),
@@ -460,7 +455,6 @@ export async function editOutgoing(id: number) {
     body: draft.body,
     inReplyTo: draft.in_reply_to,
     references: draft.references,
-    replyToId: draft.reply_to_id,
     markdown: draft.markdown,
     files: draft.attachments,
     sign: draft.sign,
@@ -470,7 +464,7 @@ export async function editOutgoing(id: number) {
   };
   if (app.compose) await api.openComposeWindow(init);
   else app.compose = init;
-  if (lost_files.length) toast("Its attachments are no longer there. Attach them again.");
+  if (files_lost) toast("Its attachments are no longer there. Attach them again.");
 }
 
 let reloadTimer: ReturnType<typeof setTimeout> | undefined;
@@ -510,13 +504,16 @@ export async function startListening() {
       case "queued":
         toast("Sending…", () => editOutgoing(payload.id));
         break;
+      case "stuck_changed":
+        if (app.stage === "ready") void attempt(refreshStuck);
+        break;
       case "outbox_changed":
       case "not_sent":
-        if (app.stage === "ready") void attempt(refreshUnfinished);
+        if (app.stage === "ready") void attempt(refreshOutbox);
         break;
       case "sent":
         toast("Message sent.");
-        if (app.stage === "ready") void attempt(refreshUnfinished);
+        if (app.stage === "ready") void attempt(refreshOutbox);
         break;
       case "reset":
         app.messages = [];

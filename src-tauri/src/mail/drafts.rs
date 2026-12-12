@@ -11,7 +11,6 @@ use crate::{
     db::{
         self,
         store::{self, Account, NewMessage},
-        threads,
     },
     state::{AppState, Event},
 };
@@ -31,7 +30,6 @@ pub struct Saved {
     pub files: Vec<String>,
     pub in_reply_to: Option<String>,
     pub references: Option<String>,
-    pub reply_to_id: Option<i64>,
     pub draft_id: Option<String>,
 }
 
@@ -89,7 +87,7 @@ pub fn save(
         raw: STANDARD.encode(raw),
         replaces,
     };
-    store::push_op(conn, account.id, &serde_json::to_string(&op)?, 0)?;
+    ops::push(conn, account.id, &op, 0)?;
     tx.commit()?;
     Ok(message_id)
 }
@@ -120,19 +118,10 @@ fn address_line(contacts: &[parse::Contact]) -> String {
         .join(", ")
 }
 
-pub fn load(conn: &Connection, account_id: i64, raw: &[u8], files: Vec<String>) -> Result<Saved> {
+pub fn load(account_id: i64, raw: &[u8], files: Vec<String>) -> Result<Saved> {
     let msg = parse::parse(raw).ok_or_else(|| anyhow!("the draft cannot be read"))?;
     let envelope = parse::envelope(&msg);
     let body = parse::any_text(&msg).replace("\r\n", "\n");
-    let reply_to_id = match &envelope.in_reply_to {
-        Some(header) => {
-            let answered = threads::message_ids(header).next().unwrap_or_default();
-            store::find_by_message_id(conn, account_id, None, answered)?
-                .first()
-                .map(|(id, _)| *id)
-        }
-        None => None,
-    };
     Ok(Saved {
         account_id,
         to: address_line(&envelope.to),
@@ -146,7 +135,6 @@ pub fn load(conn: &Connection, account_id: i64, raw: &[u8], files: Vec<String>) 
         files,
         in_reply_to: envelope.in_reply_to,
         references: envelope.references,
-        reply_to_id,
         draft_id: envelope.message_id,
     })
 }
@@ -216,11 +204,11 @@ mod tests {
         }
 
         let raw = store::body(&conn, rows[0].id).unwrap().unwrap();
-        let back = load(&conn, account.id, &raw, Vec::new()).unwrap();
+        let back = load(account.id, &raw, Vec::new()).unwrap();
         assert_eq!(back.to, "Ana Ruiz <ana@example.com>, bob@example.com");
         assert_eq!(back.bcc, "hidden@example.com");
         assert_eq!((back.subject, back.body), (draft.subject, draft.body));
-        assert!(back.markdown && back.reply_to_id.is_some());
+        assert!(back.markdown && back.in_reply_to.is_some());
         assert_eq!(back.draft_id, Some(second.clone()));
 
         let uid = || listed().first().map(|r| r.uid);

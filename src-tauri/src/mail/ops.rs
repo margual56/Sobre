@@ -1,5 +1,3 @@
-use std::collections::HashSet;
-
 use anyhow::Result;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use futures::TryStreamExt;
@@ -80,19 +78,15 @@ pub fn stuck(conn: &Connection) -> Result<Vec<Stuck>> {
         .collect())
 }
 
-fn raw_envelope(raw: &str) -> Option<parse::Envelope> {
-    let bytes = STANDARD.decode(raw).ok()?;
-    Some(parse::envelope(&parse::parse(&bytes)?))
-}
-
 fn describe(op: &Op) -> String {
     let messages = |uids: &[u32]| match uids.len() {
         1 => "a message".to_string(),
         n => format!("{n} messages"),
     };
     let subject = |raw: &str| {
-        raw_envelope(raw)
-            .map(|e| e.subject)
+        let bytes = STANDARD.decode(raw).unwrap_or_default();
+        parse::parse(&bytes)
+            .map(|msg| parse::envelope(&msg).subject)
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "(no subject)".into())
     };
@@ -117,8 +111,12 @@ fn describe(op: &Op) -> String {
     }
 }
 
+pub fn push(conn: &Connection, account_id: i64, op: &Op, due: i64) -> Result<i64> {
+    store::push_op(conn, account_id, &serde_json::to_string(op)?, due)
+}
+
 pub fn enqueue(state: &AppState, account_id: i64, op: &Op) -> Result<()> {
-    state.with_db(|conn| store::push_op(conn, account_id, &serde_json::to_string(op)?, 0))?;
+    state.with_db(|conn| push(conn, account_id, op, 0))?;
     state.send_to_syncer(
         account_id,
         match op {
@@ -134,21 +132,6 @@ pub fn append_op(role: &str, raw: &[u8]) -> Op {
         role: role.into(),
         raw: STANDARD.encode(raw),
     }
-}
-
-/// Messages whose move or deletion has not reached the server yet.
-pub fn leaving(conn: &Connection, account_id: i64, from: &str) -> Result<HashSet<u32>> {
-    let mut out = HashSet::new();
-    for pending in store::pending_ops(conn, account_id)? {
-        if let Ok(Op::Move { folder, uids, .. } | Op::Expunge { folder, uids, .. }) =
-            serde_json::from_str(&pending.payload)
-        {
-            if folder == from {
-                out.extend(uids);
-            }
-        }
-    }
-    Ok(out)
 }
 
 fn imap_flag(flag: &str) -> &'static str {
@@ -221,7 +204,7 @@ async fn apply(
                 .map_err(|e| async_imap::error::Error::No(e.to_string()))?;
             // A retry after a lost connection must not upload it twice.
             conn.session.select(&target).await?;
-            let id = raw_envelope(raw).and_then(|e| e.message_id);
+            let id = parse::parse(&bytes).and_then(|msg| parse::envelope(&msg).message_id);
             if let Some(id) = id {
                 if !find_message(conn, &id).await?.is_empty() {
                     return Ok(());
@@ -270,7 +253,7 @@ async fn select_unchanged(
     validity: Option<i64>,
 ) -> Result<(), async_imap::error::Error> {
     let mailbox = conn.session.select(folder).await?;
-    if validity.is_some() && validity != mailbox.uid_validity.map(i64::from) {
+    if imap::renumbered(validity, &mailbox) {
         return Err(async_imap::error::Error::No(format!(
             "the server renumbered the messages in {folder}, so nothing was changed. \
              Dismiss this and do it again."
@@ -355,10 +338,17 @@ pub async fn run_pending(state: &AppState, account: &Account, conn: &mut Conn) -
                 state.emit(Event::MailChanged {
                     account_id: account.id,
                 });
+                state.emit(Event::StuckChanged);
             }
             Err(e) => {
                 let stuck = attempts + 1 >= MAX_ATTEMPTS;
                 state.with_db(|c| store::fail_op(c, id, &e.to_string(), stuck))?;
+                if stuck {
+                    state.emit(Event::MailChanged {
+                        account_id: account.id,
+                    });
+                    state.emit(Event::StuckChanged);
+                }
                 return Err(e.into());
             }
         }

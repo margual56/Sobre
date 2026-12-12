@@ -154,9 +154,6 @@ async fn wait(mut conn: Conn, rx: &mut UnboundedReceiver<SyncCmd>) -> Result<Opt
             _ = tokio::time::sleep(Duration::from_secs(60)) => Wake::Timeout,
             cmd = rx.recv() => Wake::Cmd(cmd.unwrap_or(SyncCmd::Stop)),
         };
-        if let Wake::Cmd(SyncCmd::Reconnect) = wake {
-            return Ok(None);
-        }
         return Ok(Some((conn, wake)));
     }
     let Conn {
@@ -219,6 +216,12 @@ async fn session(
 ) -> Result<End> {
     status(state, account.id, "connecting", "");
     let mut conn = connect(state, account).await?;
+    // The full pass below covers everything asked for while connecting.
+    while let Ok(cmd) = rx.try_recv() {
+        if let SyncCmd::Stop = cmd {
+            return Ok(End::Stopped);
+        }
+    }
 
     status(state, account.id, "syncing", "");
     let folders = imap::list_folders(&mut conn).await?;
@@ -391,7 +394,7 @@ async fn sync_folder(
         conn.synced_inbox = Some(imap::size(&mailbox));
     }
     let validity = mailbox.uid_validity.map(i64::from);
-    if folder.uidvalidity.is_some() && folder.uidvalidity != validity {
+    if imap::renumbered(folder.uidvalidity, &mailbox) {
         state.with_db(|c| store::clear_downloaded(c, folder.id))?;
     }
 
@@ -406,12 +409,7 @@ async fn sync_folder(
     } else {
         conn.session.uid_search(query).await?
     };
-    let (local, leaving) = state.with_db(|c| {
-        Ok((
-            store::downloaded(c, folder.id)?,
-            ops::leaving(c, account.id, &folder.name)?,
-        ))
-    })?;
+    let local = state.with_db(|c| store::downloaded(c, folder.id))?;
     let (held, gone): (Vec<_>, Vec<_>) = local
         .iter()
         .filter(|m| m.received >= since)
@@ -425,7 +423,7 @@ async fn sync_folder(
     let newest_known = known.iter().max().copied().unwrap_or(0);
     let mut wanted: Vec<u32> = server
         .into_iter()
-        .filter(|uid| !known.contains(uid) && !leaving.contains(uid))
+        .filter(|uid| !known.contains(uid))
         .collect();
     wanted.sort_unstable_by(|a, b| b.cmp(a));
 
@@ -552,9 +550,7 @@ async fn search_folder(
         }
         Err(e) => return Err(e.into()),
     };
-    let renumbered =
-        folder.uidvalidity.is_some() && folder.uidvalidity != mailbox.uid_validity.map(i64::from);
-    if mailbox.exists == 0 || renumbered {
+    if mailbox.exists == 0 || imap::renumbered(folder.uidvalidity, &mailbox) {
         return Ok(false);
     }
 
@@ -745,7 +741,7 @@ pub async fn fetch_body_now(state: &Arc<AppState>, message_id: i64) -> Result<Ve
         .ok_or_else(|| anyhow!("folder not found"))?;
     let mut conn = connect(state, &account).await?;
     let mailbox = conn.session.examine(&folder.name).await?;
-    if folder.uidvalidity.is_some() && folder.uidvalidity != mailbox.uid_validity.map(i64::from) {
+    if imap::renumbered(folder.uidvalidity, &mailbox) {
         state.poke(account.id);
         bail!("the server renumbered this folder; try again in a moment");
     }
