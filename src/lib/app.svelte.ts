@@ -13,6 +13,8 @@ export interface ComposeInit {
   replyToId: number | null;
   // Carried over when a draft moves to its own window.
   bcc?: string;
+  /** Text to answer or forward; the signature goes above it. */
+  quote?: string;
   markdown?: boolean;
   files?: string[];
   /** The saved draft this continues. */
@@ -291,14 +293,13 @@ export async function startCompose(kind: "new" | "reply" | "replyAll" | "forward
   const detail = app.detail;
   if (kind === "new" || !detail) {
     const accountId = app.filter.accountId ?? app.accounts[0]?.id ?? null;
-    app.compose = { accountId, to: "", cc: "", subject: "", body: signatureBlock(accountId), inReplyTo: null, references: null, replyToId: null };
+    app.compose = { accountId, to: "", cc: "", subject: "", body: "", quote: "", inReplyTo: null, references: null, replyToId: null };
     return;
   }
   const { row, extra } = detail;
   const text = (await attempt(() => api.quoteText(row.id))) ?? "";
   const when = new Date(row.date * 1000).toLocaleString();
   const who = row.from_name ? `${row.from_name} <${row.from_addr}>` : row.from_addr;
-  const signature = signatureBlock(row.account_id);
   // Answers to encrypted mail quote it, so they start out encrypted too.
   const encrypted = detail.pgp?.encrypted ?? false;
   const secrecy = { sign: encrypted, encrypt: encrypted, quotesEncrypted: encrypted };
@@ -306,7 +307,7 @@ export async function startCompose(kind: "new" | "reply" | "replyAll" | "forward
 
   if (kind === "forward") {
     const header = `---------- Forwarded message ----------\nFrom: ${who}\nDate: ${when}\nSubject: ${row.subject}\nTo: ${extra.to.map((c) => c.addr).join(", ")}\n\n`;
-    app.compose = { accountId: row.account_id, to: "", cc: "", subject: `Fwd: ${bare}`, body: `${signature}\n\n${header}${text}`, inReplyTo: null, references: null, replyToId: null, ...secrecy };
+    app.compose = { accountId: row.account_id, to: "", cc: "", subject: `Fwd: ${bare}`, body: "", quote: `\n\n${header}${text}`, inReplyTo: null, references: null, replyToId: null, ...secrecy };
     return;
   }
   const mine = ownAddresses();
@@ -317,7 +318,8 @@ export async function startCompose(kind: "new" | "reply" | "replyAll" | "forward
     to: primary,
     cc: [...new Set(others)].join(", "),
     subject: `Re: ${bare}`,
-    body: `${signature}\n\nOn ${when}, ${who} wrote:\n${quoted(text)}\n`,
+    body: "",
+    quote: `\n\nOn ${when}, ${who} wrote:\n${quoted(text)}\n`,
     inReplyTo: extra.message_id,
     references: extra.references,
     replyToId: row.id,

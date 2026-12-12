@@ -20,7 +20,8 @@
   let bcc = $state(list(init.bcc));
   let showCopies = $state(init.cc !== "" || !!init.bcc);
   let subject = $state(init.subject);
-  let body = $state(init.body);
+  const quote = init.quote ?? "";
+  let body = $state(init.quote === undefined ? init.body : signatureBlock(untrack(() => accountId)) + quote);
   let markdown = $state(init.markdown ?? false);
   let files = $state<string[]>(init.files ?? []);
   let sending = $state(false);
@@ -40,9 +41,10 @@
   let signature = signatureBlock(untrack(() => accountId));
   function senderChanged() {
     const next = signatureBlock(accountId);
-    if (!signature) body += next;
-    else if (body.includes(signature)) body = body.replace(signature, () => next);
-    if (!signature || body.includes(next)) signature = next;
+    if (signature) body = body.replace(signature, () => next);
+    else if (body.endsWith(quote)) body = body.slice(0, body.length - quote.length) + next + quote;
+    else body += next;
+    if (body.includes(next)) signature = next;
   }
 
   let sign = $state(init.sign ?? false);
@@ -145,7 +147,7 @@
   async function popOut() {
     try {
       await save().catch(() => {});
-      await api.openComposeWindow({ ...init, draftId: stored?.id, unsaved: content() !== saved, accountId, to: to.join(", "), cc: cc.join(", "), bcc: bcc.join(", "), subject, body, markdown, sign, encrypt, files: $state.snapshot(files) });
+      await api.openComposeWindow({ ...init, quote: undefined, draftId: stored?.id, unsaved: content() !== saved, accountId, to: to.join(", "), cc: cc.join(", "), bcc: bcc.join(", "), subject, body, markdown, sign, encrypt, files: $state.snapshot(files) });
       finish();
     } catch (e) {
       error = errorText(e);
