@@ -296,7 +296,12 @@ impl AppState {
         self.send_to_syncer(account_id, SyncCmd::Poke);
     }
 
+    pub fn webkit_dir(&self) -> PathBuf {
+        self.data_dir.join("webkit")
+    }
+
     pub fn remove_temp_files(&self) {
+        std::fs::remove_dir_all(self.webkit_dir()).ok();
         for path in self.temp_files.lock().unwrap().drain(..) {
             std::fs::remove_file(path).ok();
         }

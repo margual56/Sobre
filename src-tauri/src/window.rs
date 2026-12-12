@@ -1,10 +1,13 @@
 use std::{
-    sync::{atomic::Ordering, Arc},
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 
 use tauri::{
-    AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
+    AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent, Wry,
 };
 
 use crate::{allow_navigation, memory, state::AppState};
@@ -33,19 +36,41 @@ pub fn compose(app: &AppHandle) {
     show_main(app);
 }
 
-pub fn create_main(app: &AppHandle) -> tauri::Result<()> {
-    let state = app.state::<Arc<AppState>>().inner().clone();
-    state.window_busy.store(false, Ordering::Relaxed);
+type Builder<'a> = WebviewWindowBuilder<'a, Wry, AppHandle>;
+
+fn build(
+    app: &AppHandle,
+    label: &str,
+    page: WebviewUrl,
+    configure: impl for<'a> FnOnce(Builder<'a>) -> Builder<'a>,
+) -> tauri::Result<WebviewWindow> {
+    static COUNT: AtomicU32 = AtomicU32::new(0);
+    let state = app.state::<Arc<AppState>>();
+    // Tauri registers its page protocols once per data directory, but every
+    // incognito window starts without them.
+    let own_dir = state
+        .webkit_dir()
+        .join(COUNT.fetch_add(1, Ordering::Relaxed).to_string());
     let token = state.token.clone();
     let nav_app = app.clone();
-    let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::default())
-        .title("Sobre")
-        .inner_size(1180.0, 760.0)
-        .min_inner_size(720.0, 420.0)
+    let window = configure(WebviewWindowBuilder::new(app, label, page))
         .incognito(true)
+        .data_directory(own_dir)
         .on_navigation(move |url| allow_navigation(&nav_app, &token, url))
         .build()?;
     webkit::draw_in_software(&window);
+    Ok(window)
+}
+
+pub fn create_main(app: &AppHandle) -> tauri::Result<()> {
+    let state = app.state::<Arc<AppState>>().inner().clone();
+    state.window_busy.store(false, Ordering::Relaxed);
+    let window = build(app, "main", WebviewUrl::default(), |window| {
+        window
+            .title("Sobre")
+            .inner_size(1180.0, 760.0)
+            .min_inner_size(720.0, 420.0)
+    })?;
     let closing = window.clone();
     window.on_window_event(move |event| {
         if let WindowEvent::CloseRequested { api, .. } = event {
@@ -84,6 +109,8 @@ async fn free_webkit(app: AppHandle) {
     tokio::time::sleep(Duration::from_secs(2)).await;
     if app.webview_windows().is_empty() {
         webkit::stop_network_process();
+        let dir = app.state::<Arc<AppState>>().webkit_dir();
+        std::fs::remove_dir_all(dir).ok();
     }
     memory::return_unused();
 }
@@ -94,20 +121,13 @@ pub fn destroy(window: &WebviewWindow) {
 }
 
 pub fn create_compose(app: &AppHandle, id: u32) -> tauri::Result<()> {
-    let token = app.state::<Arc<AppState>>().token.clone();
-    let nav_app = app.clone();
-    let window = WebviewWindowBuilder::new(
-        app,
-        format!("compose-{id}"),
-        WebviewUrl::App(format!("compose?draft={id}").into()),
-    )
-    .title("New message")
-    .inner_size(760.0, 640.0)
-    .min_inner_size(480.0, 360.0)
-    .incognito(true)
-    .on_navigation(move |url| allow_navigation(&nav_app, &token, url))
-    .build()?;
-    webkit::draw_in_software(&window);
+    let page = WebviewUrl::App(format!("compose?draft={id}").into());
+    let window = build(app, &format!("compose-{id}"), page, |window| {
+        window
+            .title("New message")
+            .inner_size(760.0, 640.0)
+            .min_inner_size(480.0, 360.0)
+    })?;
     let closing = window.clone();
     window.on_window_event(move |event| {
         if let WindowEvent::CloseRequested { .. } = event {
