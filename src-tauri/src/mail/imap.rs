@@ -139,18 +139,19 @@ pub fn since_query(since: i64) -> String {
     format!("SINCE {}", day.format("%d-%b-%Y"))
 }
 
-pub fn text_query(terms: &[&str], can_send_literals: bool) -> String {
-    terms
-        .iter()
-        .map(|term| {
-            if can_send_literals && !term.is_ascii() {
-                format!("TEXT {{{}+}}\r\n{term}", term.len())
-            } else {
-                format!("TEXT \"{term}\"")
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+pub fn text_query(listing: &str, terms: &[&str], can_send_literals: bool) -> String {
+    let mut query = listing.to_string();
+    if terms.iter().any(|term| !term.is_ascii()) {
+        query.insert_str(0, "CHARSET UTF-8 ");
+    }
+    for term in terms {
+        query += &if can_send_literals && !term.is_ascii() {
+            format!(" TEXT {{{}+}}\r\n{term}", term.len())
+        } else {
+            format!(" TEXT \"{term}\"")
+        };
+    }
+    query
 }
 
 pub async fn list_folders(conn: &mut Conn) -> Result<Vec<(String, String)>> {
@@ -295,12 +296,13 @@ mod tests {
     #[test]
     fn search_queries() {
         assert_eq!(since_query(1_797_087_252), "SINCE 11-Dec-2026");
+        let query = |terms: &[&str], literals| text_query("ALL", terms, literals);
         assert_eq!(
-            text_query(&["ana", "a@b.c"], true),
-            "TEXT \"ana\" TEXT \"a@b.c\""
+            query(&["ana", "a@b.c"], true),
+            "ALL TEXT \"ana\" TEXT \"a@b.c\""
         );
-        assert_eq!(text_query(&["año"], true), "TEXT {4+}\r\naño");
-        assert_eq!(text_query(&["año"], false), "TEXT \"año\"");
+        assert_eq!(query(&["año"], true), "CHARSET UTF-8 ALL TEXT {4+}\r\naño");
+        assert_eq!(query(&["año"], false), "CHARSET UTF-8 ALL TEXT \"año\"");
     }
 
     #[test]

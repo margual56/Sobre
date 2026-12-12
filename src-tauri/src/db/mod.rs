@@ -43,12 +43,15 @@ pub fn open(data_dir: &Path, key: &DbKey) -> Result<Connection> {
     conn.execute_batch(SCHEMA).context("creating the schema")?;
     add_column(&conn, "accounts", "signature", "TEXT NOT NULL DEFAULT ''")?;
     add_column(&conn, "messages", "thread", "INTEGER")?;
-    add_column(&conn, "messages", "received", "INTEGER NOT NULL DEFAULT 0")?;
-    conn.execute("UPDATE messages SET received = date WHERE received = 0", [])?;
+    if add_column(&conn, "messages", "received", "INTEGER NOT NULL DEFAULT 0")? {
+        conn.execute("UPDATE messages SET received = date", [])?;
+    }
     conn.execute_batch(
         "DROP INDEX IF EXISTS messages_by_thread;
-         CREATE INDEX IF NOT EXISTS messages_by_conversation
-           ON messages (thread, folder_id, date, seen, message_id)",
+         DROP INDEX IF EXISTS messages_by_conversation;
+         CREATE INDEX IF NOT EXISTS messages_by_recent_conversation
+           ON messages (thread, folder_id, date, seen, message_id, received);
+         CREATE INDEX IF NOT EXISTS messages_by_uid ON messages (folder_id, uid, received)",
     )?;
     threads::assign_missing(&conn)?;
     conn.execute_batch(
@@ -71,7 +74,7 @@ pub fn temporary() -> (Connection, std::path::PathBuf) {
     (conn, dir)
 }
 
-fn add_column(conn: &Connection, table: &str, name: &str, definition: &str) -> Result<()> {
+fn add_column(conn: &Connection, table: &str, name: &str, definition: &str) -> Result<bool> {
     let exists: bool = conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
         [table, name],
@@ -82,7 +85,7 @@ fn add_column(conn: &Connection, table: &str, name: &str, definition: &str) -> R
             "ALTER TABLE {table} ADD COLUMN {name} {definition}"
         ))?;
     }
-    Ok(())
+    Ok(!exists)
 }
 
 pub fn rekey(conn: &Connection, new_key: &DbKey) -> Result<()> {

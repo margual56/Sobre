@@ -326,20 +326,22 @@ async fn sync_folder(
     } else {
         conn.session.uid_search(query).await?
     };
-    let local = state.with_db(|c| store::downloaded_uids(c, folder.id, since))?;
-    let (held, gone): (Vec<_>, Vec<_>) =
-        local.into_iter().partition(|(_, uid)| server.contains(uid));
+    let (local, leaving) = state.with_db(|c| {
+        Ok((
+            store::downloaded(c, folder.id)?,
+            ops::leaving(c, account.id, &folder.name)?,
+        ))
+    })?;
+    let (held, gone): (Vec<_>, Vec<_>) = local
+        .iter()
+        .filter(|m| m.received >= since)
+        .map(|m| (m.id, m.uid))
+        .partition(|(_, uid)| server.contains(uid));
     let gone: Vec<i64> = gone.into_iter().map(|(id, _)| id).collect();
     let mut changed = !gone.is_empty();
     state.with_db(|c| store::delete_messages(c, &gone))?;
 
-    let (known, leaving) = state.with_db(|c| {
-        Ok((
-            store::downloaded_uids(c, folder.id, i64::MIN)?,
-            ops::leaving(c, account.id, &folder.name)?,
-        ))
-    })?;
-    let known: HashSet<u32> = known.into_iter().map(|(_, uid)| uid).collect();
+    let known: HashSet<u32> = local.iter().map(|m| m.uid).collect();
     let newest_known = known.iter().max().copied().unwrap_or(0);
     let mut wanted: Vec<u32> = server
         .into_iter()
@@ -420,9 +422,9 @@ pub async fn search(
     let mut all = Found::default();
     for (account, result) in futures::future::join_all(searches).await {
         match result {
-            Ok(found) => {
-                all.ids.extend(found.ids);
-                all.more |= found.more;
+            Ok((ids, more)) => {
+                all.ids.extend(ids);
+                all.more |= more;
             }
             Err(e) => {
                 log::warn!("searching account {}: {e:#}", account.id);
@@ -439,60 +441,59 @@ async fn search_account(
     folders: &[&Folder],
     text: &str,
     turn: u64,
-) -> Result<Found> {
+) -> Result<(Vec<i64>, bool)> {
     let mut conn = connect(state, account).await?;
-    let mut all = Found::default();
+    let mut ids = Vec::new();
+    let mut more = false;
     for folder in folders {
         if state.search_turn.load(Ordering::Relaxed) != turn {
             break;
         }
-        let found = search_folder(state, account, &mut conn, folder, text).await?;
-        all.ids.extend(found.ids);
-        all.more |= found.more;
+        more |= search_folder(state, account, &mut conn, folder, text, &mut ids).await?;
     }
     conn.session.logout().await.ok();
-    Ok(all)
+    Ok((ids, more))
 }
 
+/// Returns whether there were too many matches to fetch them all.
 async fn search_folder(
     state: &Arc<AppState>,
     account: &Account,
     conn: &mut Conn,
     folder: &Folder,
     text: &str,
-) -> Result<Found> {
+    ids: &mut Vec<i64>,
+) -> Result<bool> {
     let mailbox = match conn.session.examine(&folder.name).await {
         Ok(m) => m,
         Err(async_imap::error::Error::No(_)) | Err(async_imap::error::Error::Bad(_)) => {
-            return Ok(Found::default())
+            return Ok(false)
         }
         Err(e) => return Err(e.into()),
     };
     let renumbered =
         folder.uidvalidity.is_some() && folder.uidvalidity != mailbox.uid_validity.map(i64::from);
     if mailbox.exists == 0 || renumbered {
-        return Ok(Found::default());
+        return Ok(false);
     }
 
-    let terms = store::search_terms(text);
-    let charset = if text.is_ascii() {
-        ""
-    } else {
-        "CHARSET UTF-8 "
-    };
     let hits = conn
         .session
-        .uid_search(format!(
-            "{charset}{} {}",
+        .uid_search(imap::text_query(
             imap::listing_query(conn.is_gmail, &folder.role),
-            imap::text_query(&terms, conn.can_send_literals)
+            &store::search_terms(text),
+            conn.can_send_literals,
         ))
         .await?;
 
+    // Regular syncs skip old mail, so it may have changed since the last search.
+    let old = state.with_db(|c| store::old_matches(c, folder.id, text))?;
+    refresh_flags(state, conn, folder.id, &old).await?;
+
     let held: HashSet<u32> = state
-        .with_db(|c| store::downloaded_uids(c, folder.id, i64::MIN))?
-        .into_iter()
-        .map(|(_, uid)| uid)
+        .with_db(|c| store::downloaded(c, folder.id))?
+        .iter()
+        .map(|m| m.uid)
         .collect();
     let mut missing: Vec<u32> = hits.difference(&held).copied().collect();
     missing.sort_unstable_by(|a, b| b.cmp(a));
@@ -500,21 +501,14 @@ async fn search_folder(
     missing.truncate(SEARCH_PAGE);
     fetch_headers(state, account, conn, folder, &missing, &[]).await?;
 
-    // Regular syncs skip old mail, so it may have changed since the last search.
-    let old = state.with_db(|c| store::old_matches(c, folder.id, store::recent_since(), text))?;
-    refresh_flags(state, conn, folder.id, &old).await?;
-
-    let ids = state
-        .with_db(|c| store::downloaded_uids(c, folder.id, i64::MIN))?
-        .into_iter()
-        .filter(|(_, uid)| hits.contains(uid))
-        .map(|(id, _)| id)
-        .collect();
-    Ok(Found {
-        ids,
-        more,
-        failed: Vec::new(),
-    })
+    ids.extend(
+        state
+            .with_db(|c| store::downloaded(c, folder.id))?
+            .iter()
+            .filter(|m| hits.contains(&m.uid))
+            .map(|m| m.id),
+    );
+    Ok(more)
 }
 
 async fn refresh_flags(

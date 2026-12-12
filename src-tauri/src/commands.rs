@@ -889,11 +889,6 @@ pub fn set_window_busy(state: Shared, busy: bool) {
 }
 
 #[tauri::command]
-pub fn take_pending_compose(state: Shared) -> bool {
-    state.compose_when_loaded.swap(false, Ordering::Relaxed)
-}
-
-#[tauri::command]
 pub fn close_window(window: tauri::WebviewWindow) -> Cmd<()> {
     if window.label() == "main" {
         return Err("the main window is not closed this way".into());
@@ -952,7 +947,7 @@ pub fn get_stats(state: Shared) -> Cmd<Stats> {
         };
         const DAY: i64 = 86_400;
         let mut periods = Vec::new();
-        for (label, seconds) in [("Last 24 hours", DAY), ("Last 7 days", 7 * DAY), ("Last 30 days", 30 * DAY), ("Last 2 months", 61 * DAY)] {
+        for (label, seconds) in [("Last 24 hours", DAY), ("Last 7 days", 7 * DAY), ("Last 30 days", 30 * DAY), ("Last 2 months", store::RECENT_SECONDS)] {
             periods.push(PeriodStats {
                 label,
                 received: since(RECEIVED, seconds)?,

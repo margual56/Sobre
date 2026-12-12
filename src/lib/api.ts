@@ -258,7 +258,6 @@ export const api = {
   takeComposeDraft: <T>(id: number) => invoke<T | null>("take_compose_draft", { id }),
   closeWindow: () => invoke<void>("close_window"),
   setWindowBusy: (busy: boolean) => invoke<void>("set_window_busy", { busy }),
-  takePendingCompose: () => invoke<boolean>("take_pending_compose"),
   pgpStatus: (email: string, recipients: string[]) => invoke<PgpStatus>("pgp_status", { email, recipients }),
   pgpCreateKey: (accountId: number) => invoke<void>("pgp_create_key", { accountId }),
   pgpImportFile: () => invoke<string[]>("pgp_import_file"),

@@ -22,7 +22,7 @@
     try {
       await startListening();
       await refreshStatus();
-      if (app.stage === "ready" && (await api.takePendingCompose())) void startCompose("new");
+      if (app.stage === "ready" && location.search === "?compose") void startCompose("new");
     } catch (e) {
       toast(errorText(e));
     }

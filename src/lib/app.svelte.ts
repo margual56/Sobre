@@ -131,17 +131,20 @@ export async function loadEverything() {
 
 let listToken = 0;
 
+const listQuery = (offset: number, limit: number) => ({
+  account_id: app.filter.accountId,
+  folder_id: app.filter.folderId,
+  role: app.filter.role,
+  search: app.filter.search.trim() || null,
+  found: app.serverMatches?.ids ?? [],
+  conversations: app.grouped,
+  offset,
+  limit,
+});
+
 export async function loadMessages() {
   const token = ++listToken;
-  const rows = await api.messages({
-    account_id: app.filter.accountId,
-    folder_id: app.filter.folderId,
-    role: app.filter.role,
-    search: app.filter.search.trim() || null,
-    found: app.serverMatches?.ids ?? [],
-    conversations: app.grouped,
-    limit: app.listLimit,
-  });
+  const rows = await api.messages(listQuery(0, app.listLimit));
   if (token !== listToken) return;
   app.messages = rows;
   if (app.selectedId !== null && !rows.some((r) => r.id === app.selectedId)) {
@@ -154,10 +157,21 @@ export async function loadMessages() {
   if (app.detail) await loadConversation(app.detail.row.id);
 }
 
+let loadingMore = false;
+
 export async function showMore() {
-  if (app.messages.length < app.listLimit) return;
-  app.listLimit += PAGE;
-  await loadMessages();
+  if (loadingMore || app.messages.length < app.listLimit) return;
+  loadingMore = true;
+  const token = listToken;
+  try {
+    const rows = await api.messages(listQuery(app.messages.length, PAGE));
+    if (token !== listToken) return;
+    const shown = new Set(app.messages.map((m) => m.id));
+    app.listLimit += PAGE;
+    app.messages.push(...rows.filter((r) => !shown.has(r.id)));
+  } finally {
+    loadingMore = false;
+  }
 }
 
 let searchToken = 0;
@@ -177,11 +191,17 @@ async function searchServer(token: number) {
   }
 }
 
-export async function applyFilter() {
-  const token = ++searchToken;
+function resetSearch() {
+  searchToken++;
   clearTimeout(searchTimer);
   app.listLimit = PAGE;
   app.serverMatches = null;
+  app.searchingServer = false;
+}
+
+export async function applyFilter() {
+  resetSearch();
+  const token = searchToken;
   app.searchingServer = app.filter.search.trim().length > 2 && !app.demo;
   if (app.searchingServer) searchTimer = setTimeout(() => searchServer(token), 600);
   await loadMessages();
@@ -398,9 +418,7 @@ export async function startListening() {
         app.dialog = null;
         app.sync = {};
         app.filter = { accountId: null, role: "inbox", folderId: null, search: "" };
-        searchToken++;
-        app.serverMatches = null;
-        app.searchingServer = false;
+        resetSearch();
         void refreshStatus();
         break;
       case "locked":

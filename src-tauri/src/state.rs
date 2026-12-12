@@ -69,7 +69,6 @@ pub struct AppState {
     pub tray_problem: Mutex<Option<String>>,
     pub search_turn: AtomicU64,
     pub window_busy: AtomicBool,
-    pub compose_when_loaded: AtomicBool,
     demo: AtomicBool,
     pub compose_drafts: Mutex<HashMap<u32, serde_json::Value>>,
     pub opened_pgp: Mutex<HashMap<[u8; 32], Arc<crate::pgp::Opened>>>,
@@ -100,7 +99,6 @@ impl AppState {
             tray_problem: Mutex::default(),
             search_turn: Default::default(),
             window_busy: Default::default(),
-            compose_when_loaded: Default::default(),
             demo: Default::default(),
             sink: Mutex::new(None),
         })

@@ -136,7 +136,7 @@ fn on_event(app: &AppHandle, state: &AppState, event: Event) {
             // Compose windows hold decrypted text.
             for (label, window) in app.webview_windows() {
                 if label.starts_with("compose-") {
-                    window::destroy(&window);
+                    window.destroy().ok();
                 }
             }
         }
@@ -253,7 +253,6 @@ pub fn run() {
             commands::take_compose_draft,
             commands::close_window,
             commands::set_window_busy,
-            commands::take_pending_compose,
             commands::get_stats,
             commands::clear_storage,
             commands::check_update,
@@ -312,7 +311,7 @@ pub fn run() {
             let has_tray = tray_problem.is_none();
             *state.tray_problem.lock().unwrap() = tray_problem;
             if !(has_tray && std::env::args().any(|a| a == "--minimized")) {
-                window::create_main(&handle)?;
+                window::create_main(&handle, window::MAIN_PAGE)?;
             }
             Ok(())
         })

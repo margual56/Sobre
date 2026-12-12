@@ -205,11 +205,8 @@ pub fn clear_folder(conn: &Connection, folder_id: i64) -> Result<()> {
 }
 
 pub fn clear_downloaded(conn: &Connection, folder_id: i64) -> Result<()> {
-    let downloaded: Vec<i64> = downloaded_uids(conn, folder_id, i64::MIN)?
-        .into_iter()
-        .map(|(id, _)| id)
-        .collect();
-    delete_messages(conn, &downloaded)
+    let ids: Vec<i64> = downloaded(conn, folder_id)?.iter().map(|m| m.id).collect();
+    delete_messages(conn, &ids)
 }
 
 pub fn next_local_uid(conn: &Connection, folder_id: i64) -> Result<u32> {
@@ -352,8 +349,10 @@ pub struct ListQuery {
 }
 
 /// Older mail is only looked at when searching.
+pub const RECENT_SECONDS: i64 = 61 * 86_400;
+
 pub fn recent_since() -> i64 {
-    super::now() - 61 * 86_400
+    super::now() - RECENT_SECONDS
 }
 
 pub fn search_terms(text: &str) -> Vec<&str> {
@@ -550,13 +549,22 @@ pub fn delete_messages(conn: &Connection, ids: &[i64]) -> Result<()> {
     Ok(())
 }
 
-pub fn downloaded_uids(conn: &Connection, folder_id: i64, since: i64) -> Result<Vec<(i64, u32)>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, uid FROM messages WHERE folder_id = ?1 AND uid < ?2 AND received >= ?3",
-    )?;
+pub struct Downloaded {
+    pub id: i64,
+    pub uid: u32,
+    pub received: i64,
+}
+
+pub fn downloaded(conn: &Connection, folder_id: i64) -> Result<Vec<Downloaded>> {
+    let mut stmt =
+        conn.prepare("SELECT id, uid, received FROM messages WHERE folder_id = ?1 AND uid < ?2")?;
     let rows = stmt
-        .query_map(params![folder_id, LOCAL_UID, since], |r| {
-            Ok((r.get(0)?, r.get(1)?))
+        .query_map(params![folder_id, LOCAL_UID], |r| {
+            Ok(Downloaded {
+                id: r.get(0)?,
+                uid: r.get(1)?,
+                received: r.get(2)?,
+            })
         })?
         .collect::<rusqlite::Result<_>>()?;
     Ok(rows)
@@ -624,19 +632,14 @@ pub fn missing_bodies(
     Ok(rows)
 }
 
-pub fn old_matches(
-    conn: &Connection,
-    folder_id: i64,
-    before: i64,
-    text: &str,
-) -> Result<Vec<(i64, u32)>> {
+pub fn old_matches(conn: &Connection, folder_id: i64, text: &str) -> Result<Vec<(i64, u32)>> {
     let mut stmt = conn.prepare(
         "SELECT id, uid FROM messages WHERE folder_id = ?1 AND uid < ?2 AND received < ?3
            AND id IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?4)",
     )?;
     let rows = stmt
         .query_map(
-            params![folder_id, LOCAL_UID, before, fts_query(text)],
+            params![folder_id, LOCAL_UID, recent_since(), fts_query(text)],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?
         .collect::<rusqlite::Result<_>>()?;
@@ -868,7 +871,7 @@ mod tests {
             .prepare(
                 "EXPLAIN QUERY PLAN SELECT m.id FROM messages m WHERE NOT EXISTS (
                     SELECT 1 FROM messages newer WHERE newer.thread = m.thread
-                       AND newer.folder_id = m.folder_id
+                       AND newer.folder_id = m.folder_id AND newer.received >= 0
                        AND (newer.date, newer.id) > (m.date, m.id))",
             )
             .unwrap()
@@ -877,7 +880,8 @@ mod tests {
             .collect::<rusqlite::Result<_>>()
             .unwrap();
         assert!(
-            plan.iter().any(|p| p.contains("messages_by_conversation")),
+            plan.iter()
+                .any(|p| p.contains("COVERING INDEX messages_by_recent_conversation")),
             "{plan:?}"
         );
 
@@ -885,6 +889,46 @@ mod tests {
             .unwrap();
         threads::assign_missing(&conn).unwrap();
         assert_eq!(list(true).len(), 2);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn old_mail_is_only_found_by_searching() {
+        let (conn, dir) = temporary();
+        let acc = insert_account(&conn, &Account::sample("me@example.org")).unwrap();
+        sync_folders(&conn, acc, &[("INBOX".into(), "inbox".into())]).unwrap();
+        let inbox = folder_by_role(&conn, acc, "inbox").unwrap().unwrap().id;
+        let envelope = Envelope {
+            subject: "Cheap pills".into(),
+            ..Default::default()
+        };
+        let old = NewMessage {
+            account_id: acc,
+            folder_id: inbox,
+            uid: 2,
+            size: 10,
+            seen: false,
+            flagged: false,
+            answered: false,
+            received: recent_since() - 1,
+            envelope: &envelope,
+        };
+        let id = insert_message(&conn, &old).unwrap().unwrap();
+        let list = |search: Option<&str>, found: Vec<i64>| -> Vec<i64> {
+            let query = ListQuery {
+                search: search.map(str::to_string),
+                found,
+                ..Default::default()
+            };
+            let rows = list_messages(&conn, &query).unwrap();
+            rows.iter().map(|m| m.id).collect()
+        };
+
+        assert!(list(None, vec![]).is_empty());
+        assert_eq!(unread_count(&conn).unwrap(), 0);
+        assert_eq!(list(Some("cheap"), vec![]), [id]);
+        assert_eq!(list(Some("only on the server"), vec![id]), [id]);
+        assert_eq!(old_matches(&conn, inbox, "cheap").unwrap(), [(id, 2)]);
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -969,33 +1013,6 @@ mod tests {
             .unwrap()
         };
         assert_eq!(find("pineap").len(), 1);
-
-        let old_id = insert_message(
-            &conn,
-            &NewMessage {
-                received: recent_since() - 1,
-                ..new(acc, inbox.id, 2, &env)
-            },
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(
-            list_messages(&conn, &ListQuery::default()).unwrap().len(),
-            1
-        );
-        assert_eq!(unread_count(&conn).unwrap(), 1);
-        assert_eq!(find("cheap")[0].id, old_id);
-        let found = ListQuery {
-            search: Some("only on the server".into()),
-            found: vec![old_id],
-            ..Default::default()
-        };
-        assert_eq!(list_messages(&conn, &found).unwrap()[0].id, old_id);
-        assert_eq!(
-            old_matches(&conn, inbox.id, recent_since(), "cheap").unwrap(),
-            [(old_id, 2)]
-        );
-        delete_messages(&conn, &[old_id]).unwrap();
         assert_eq!(find("ana invoice").len(), 1);
         assert_eq!(find("pills").len(), 0);
         assert_eq!(
