@@ -65,6 +65,8 @@ fn is_own_page(token: &str, url: &url::Url) -> bool {
     }
 }
 
+/// WebKit asks this only about addresses that `frame-src` in tauri.conf.json
+/// allows, so the policy lists the schemes of links even though none may load.
 pub(crate) fn allow_navigation(app: &AppHandle, token: &str, url: &url::Url) -> bool {
     if is_own_page(token, url) {
         return true;
@@ -487,6 +489,20 @@ mod tests {
             "file:///etc/passwd",
         ] {
             assert!(!own(link), "{link}");
+        }
+    }
+
+    #[test]
+    fn page_policy_lets_link_clicks_reach_the_app() {
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let csp = config["app"]["security"]["csp"].as_str().unwrap();
+        let frames = csp
+            .split(';')
+            .find_map(|rule| rule.trim().strip_prefix("frame-src "))
+            .unwrap();
+        for scheme in ["http:", "https:", "mailto:"] {
+            assert!(frames.split(' ').any(|s| s == scheme), "{scheme}");
         }
     }
 }
