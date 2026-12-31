@@ -609,7 +609,7 @@ pub async fn search_server(
 #[tauri::command]
 pub fn open_link(app: AppHandle, url: String) -> Cmd<()> {
     let parsed = url::Url::parse(&url).map_err(|e| e.to_string())?;
-    if !matches!(parsed.scheme(), "http" | "https" | "mailto") {
+    if !crate::LINK_SCHEMES.contains(&parsed.scheme()) {
         return Err("only web and mail links can be opened".into());
     }
     app.opener()

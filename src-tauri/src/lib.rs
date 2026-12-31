@@ -51,6 +51,9 @@ pub fn tray_available() -> bool {
     .any(|path| std::path::Path::new(&path).exists())
 }
 
+/// The links that may be handed to the system.
+pub(crate) const LINK_SCHEMES: [&str; 3] = ["http", "https", "mailto"];
+
 fn is_own_page(token: &str, dev_url: Option<&url::Url>, url: &url::Url) -> bool {
     match url.scheme() {
         "tauri" | "about" => true,
@@ -70,7 +73,7 @@ pub(crate) fn allow_navigation(app: &AppHandle, token: &str, url: &url::Url) -> 
     if is_own_page(token, dev_url.filter(|_| tauri::is_dev()), url) {
         return true;
     }
-    if matches!(url.scheme(), "http" | "https" | "mailto") {
+    if LINK_SCHEMES.contains(&url.scheme()) {
         app.emit("link-clicked", url.as_str()).ok();
     }
     false
@@ -509,8 +512,11 @@ mod tests {
             .split(';')
             .find_map(|rule| rule.trim().strip_prefix("frame-src "))
             .unwrap();
-        for scheme in ["http:", "https:", "mailto:"] {
-            assert!(frames.split(' ').any(|s| s == scheme), "{scheme}");
+        for scheme in LINK_SCHEMES {
+            assert!(
+                frames.split(' ').any(|s| s == format!("{scheme}:")),
+                "{scheme}"
+            );
         }
     }
 }
