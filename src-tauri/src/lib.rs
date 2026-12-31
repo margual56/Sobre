@@ -51,24 +51,28 @@ pub fn tray_available() -> bool {
     .any(|path| std::path::Path::new(&path).exists())
 }
 
-pub(crate) fn allow_navigation(app: &AppHandle, token: &str, url: &url::Url) -> bool {
+fn is_own_page(token: &str, url: &url::Url) -> bool {
     match url.scheme() {
         "tauri" | "about" => true,
         "mailbody" => url.path().starts_with(&format!("/{token}/")),
-        "http" | "https"
-            if matches!(
-                url.host_str(),
-                Some("localhost" | "127.0.0.1" | "tauri.localhost")
-            ) =>
-        {
-            true
-        }
-        "http" | "https" | "mailto" => {
-            app.emit("link-clicked", url.as_str()).ok();
-            false
-        }
+        "http" | "https" => match url.host_str() {
+            Some("tauri.localhost") => cfg!(windows),
+            // The `devUrl` in tauri.conf.json.
+            Some("localhost") => tauri::is_dev() && url.port() == Some(1420),
+            _ => false,
+        },
         _ => false,
     }
+}
+
+pub(crate) fn allow_navigation(app: &AppHandle, token: &str, url: &url::Url) -> bool {
+    if is_own_page(token, url) {
+        return true;
+    }
+    if matches!(url.scheme(), "http" | "https" | "mailto") {
+        app.emit("link-clicked", url.as_str()).ok();
+    }
+    false
 }
 
 async fn blocking<T: Send + 'static>(
@@ -462,4 +466,27 @@ pub fn run() {
         }
         _ => {}
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn links_in_mail_are_not_own_pages() {
+        let own = |url: &str| is_own_page("secret", &url::Url::parse(url).unwrap());
+        assert!(own("tauri://localhost/index.html"));
+        assert!(own("mailbody://localhost/secret/1/doc"));
+        assert!(!own("mailbody://localhost/guess/1/doc"));
+        for link in [
+            "https://example.com/",
+            "http://localhost/",
+            "http://localhost:8080/admin",
+            "http://127.0.0.1:1420/",
+            "mailto:a@example.com",
+            "file:///etc/passwd",
+        ] {
+            assert!(!own(link), "{link}");
+        }
+    }
 }
