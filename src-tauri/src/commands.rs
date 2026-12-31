@@ -425,12 +425,6 @@ pub struct UnsubscribeOffer {
 
 impl UnsubscribePlan {
     fn offer(&self) -> UnsubscribeOffer {
-        let host = |u: &str| {
-            url::Url::parse(u)
-                .ok()
-                .and_then(|u| u.host_str().map(str::to_string))
-                .unwrap_or_default()
-        };
         match self {
             UnsubscribePlan::Mail { to, .. } => UnsubscribeOffer {
                 method: "mail",
@@ -438,7 +432,10 @@ impl UnsubscribePlan {
             },
             UnsubscribePlan::Link(url) => UnsubscribeOffer {
                 method: "link",
-                target: host(url),
+                target: url::Url::parse(url)
+                    .ok()
+                    .and_then(|u| u.host_str().map(str::to_string))
+                    .unwrap_or_default(),
             },
         }
     }
