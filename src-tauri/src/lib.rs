@@ -51,24 +51,32 @@ pub fn tray_available() -> bool {
     .any(|path| std::path::Path::new(&path).exists())
 }
 
-pub(crate) fn allow_navigation(app: &AppHandle, token: &str, url: &url::Url) -> bool {
+/// The links that may be handed to the system.
+pub(crate) const LINK_SCHEMES: [&str; 3] = ["http", "https", "mailto"];
+
+fn is_own_page(token: &str, dev_url: Option<&url::Url>, url: &url::Url) -> bool {
     match url.scheme() {
         "tauri" | "about" => true,
         "mailbody" => url.path().starts_with(&format!("/{token}/")),
-        "http" | "https"
-            if matches!(
-                url.host_str(),
-                Some("localhost" | "127.0.0.1" | "tauri.localhost")
-            ) =>
-        {
-            true
-        }
-        "http" | "https" | "mailto" => {
-            app.emit("link-clicked", url.as_str()).ok();
-            false
+        "http" | "https" => {
+            (cfg!(windows) && url.host_str() == Some("tauri.localhost"))
+                || dev_url.is_some_and(|dev| dev.origin() == url.origin())
         }
         _ => false,
     }
+}
+
+/// WebKit asks this only about addresses that `frame-src` in tauri.conf.json
+/// allows, so the policy lists the schemes of links even though none may load.
+pub(crate) fn allow_navigation(app: &AppHandle, token: &str, url: &url::Url) -> bool {
+    let dev_url = app.config().build.dev_url.as_ref();
+    if is_own_page(token, dev_url.filter(|_| tauri::is_dev()), url) {
+        return true;
+    }
+    if LINK_SCHEMES.contains(&url.scheme()) {
+        app.emit("link-clicked", url.as_str()).ok();
+    }
+    false
 }
 
 async fn blocking<T: Send + 'static>(
@@ -462,4 +470,53 @@ pub fn run() {
         }
         _ => {}
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn links_in_mail_are_not_own_pages() {
+        let own = |url: &str| is_own_page("secret", None, &url::Url::parse(url).unwrap());
+        assert!(own("tauri://localhost/index.html"));
+        assert!(own("mailbody://localhost/secret/1/doc"));
+        assert!(!own("mailbody://localhost/guess/1/doc"));
+        for link in [
+            "https://example.com/",
+            "http://localhost/",
+            "http://localhost:8080/admin",
+            "http://localhost:1420/",
+            "mailto:a@example.com",
+            "file:///etc/passwd",
+        ] {
+            assert!(!own(link), "{link}");
+        }
+
+        let dev = url::Url::parse("http://localhost:1420").unwrap();
+        assert!(is_own_page(
+            "secret",
+            Some(&dev),
+            &dev.join("/compose").unwrap()
+        ));
+        let other = url::Url::parse("http://localhost:8080/").unwrap();
+        assert!(!is_own_page("secret", Some(&dev), &other));
+    }
+
+    #[test]
+    fn page_policy_lets_link_clicks_reach_the_app() {
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let csp = config["app"]["security"]["csp"].as_str().unwrap();
+        let frames = csp
+            .split(';')
+            .find_map(|rule| rule.trim().strip_prefix("frame-src "))
+            .unwrap();
+        for scheme in LINK_SCHEMES {
+            assert!(
+                frames.split(' ').any(|s| s == format!("{scheme}:")),
+                "{scheme}"
+            );
+        }
+    }
 }

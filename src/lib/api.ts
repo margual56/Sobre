@@ -119,7 +119,7 @@ export interface MessageDetail {
   kind: "html" | "markdown" | "plain";
   blocked_images: number;
   deceptive_links: string[];
-  unsubscribe: { method: "one_click" | "mail" | "link"; target: string } | null;
+  unsubscribe: { method: "mail" | "link"; target: string } | null;
   pgp: PgpInfo | null;
   body_url: string;
 }

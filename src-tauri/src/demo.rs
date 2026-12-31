@@ -100,7 +100,7 @@ fn samples() -> Vec<Sample> {
         Sample { from_name: "Clara Jiménez", from_addr: "clara@northwind.example", subject: "Lunch on Thursday?", hours_ago: 1.6, seen: false, text: "Hi Alex,\n\nAre you free on Thursday around 13:30? There's a new place by the river I've been meaning to try, and I want to hear how the move went.\n\nIf Thursday is bad, Friday works too.\n\nClara\n", ..BASE },
         Sample { from_name: "Stripe", from_addr: "receipts@stripe.com", subject: "Your receipt from Northwind Analytics #2931-5521", hours_ago: 5.2, text: "Receipt from Northwind Analytics\n\nAmount paid: EUR 14.00\nDate: 6 October 2026\nReceipt number: 2931-5521\n", html: Some(RECEIPT_HTML), attachment: Some(("Receipt-2931-5521.pdf", "application/pdf", PDF)), ..BASE },
         Sample { from_name: "service@paypal.com", from_addr: "security@account-verify.example", subject: "Action required: confirm your account", hours_ago: 7.5, seen: false, verdict: Some(Verdict::Failed), text: "Your account has been limited. Confirm your identity within 24 hours.\n", html: Some(PHISH_HTML), headers: "Reply-To: helpdesk@fastmail-recovery.example\r\n", ..BASE },
-        Sample { from_name: "Field Weekly", from_addr: "hello@fieldweekly.example", subject: "#214: SQLite pages, Rust 1.98, and a three-pane mail client", hours_ago: 20.0, text: "Field Weekly, issue 214.\n", html: Some(NEWSLETTER_HTML), headers: "List-Unsubscribe: <https://fieldweekly.example/unsubscribe?u=7f3a21>\r\nList-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n", ..BASE },
+        Sample { from_name: "Field Weekly", from_addr: "hello@fieldweekly.example", subject: "#214: SQLite pages, Rust 1.98, and a three-pane mail client", hours_ago: 20.0, text: "Field Weekly, issue 214.\n", html: Some(NEWSLETTER_HTML), headers: "List-Unsubscribe: <https://fieldweekly.example/unsubscribe?u=7f3a21>\r\n", ..BASE },
         Sample { from_name: "Dana Okafor", from_addr: "dana@fieldnotes.example", subject: "Notes from the sync meeting", hours_ago: 26.0, flagged: true, verdict: Some(Verdict::Unverified), text: NOTES_MD, ..BASE },
         Sample { from_name: "Hetzner Online", from_addr: "billing@hetzner.com", subject: "Invoice 0842117 is available", hours_ago: 49.0, text: "Dear customer,\n\nYour invoice 0842117 for October 2026 is now available in your account.\n\nAmount due: EUR 4.51\nPayment method: direct debit\n\nNo action is needed.\n\nKind regards\nHetzner Online\n", attachment: Some(("Hetzner_2026-10-01_0842117.pdf", "application/pdf", PDF)), ..BASE },
         Sample { from_name: "Lucía Rivera", from_addr: "lucia.rivera@gmail.com", subject: "Photos from the weekend", hours_ago: 74.0, text: "Hola!\n\nHere are the photos from Saturday. The one by the lighthouse came out great.\n\nCall me on Sunday?\n\nBesos,\nLucía\n", attachment: Some(("lighthouse.pdf", "application/pdf", PDF)), ..BASE },
@@ -349,7 +349,7 @@ mod tests {
         let raw = store::body(&conn, news.id).unwrap().unwrap();
         assert!(parse::list_unsubscribe(&parse::parse(&raw).unwrap())
             .unwrap()
-            .one_click
+            .link
             .is_some());
 
         let sent = store::list_messages(
