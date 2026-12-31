@@ -349,7 +349,7 @@ mod tests {
         let raw = store::body(&conn, news.id).unwrap().unwrap();
         assert!(parse::list_unsubscribe(&parse::parse(&raw).unwrap())
             .unwrap()
-            .one_click
+            .link
             .is_some());
 
         let sent = store::list_messages(

@@ -38,16 +38,15 @@
     const offer = detail?.unsubscribe;
     if (!detail || !offer) return;
     const question = {
-      one_click: `Unsubscribe from this sender? Sobre will send the request to ${offer.target}.`,
       mail: `Unsubscribe from this sender? Sobre will send an email from your address to ${offer.target}.`,
-      link: `This sender only offers an unsubscribe page at ${offer.target}. Open it in your browser?`,
+      link: `Unsubscribe from this sender? The page at ${offer.target} will open in your browser.`,
     }[offer.method];
     if (!(await ask(question, offer.method === "link" ? "Open page" : "Unsubscribe"))) return;
     unsubscribing = true;
     await attempt(async () => {
       const url = await api.unsubscribe(detail.row.id);
       if (url) await api.openLink(url);
-      else toast(`Unsubscribe request sent to ${offer.target}.`);
+      else toast(`Unsubscribe email sent to ${offer.target}.`);
     });
     unsubscribing = false;
   }

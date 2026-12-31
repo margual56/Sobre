@@ -112,24 +112,6 @@ pub async fn fetch_public(url: &str, max_bytes: usize) -> Result<Fetched> {
     bail!("too many redirects")
 }
 
-pub async fn post_form_public(url: &str, body: &str) -> Result<()> {
-    let url = Url::parse(url)?;
-    if url.scheme() != "https" {
-        bail!("only https is accepted here");
-    }
-    let response = client_for(&url)
-        .await?
-        .post(url)
-        .header("Content-Type", "application/x-www-form-urlencoded")
-        .body(body.to_string())
-        .send()
-        .await?;
-    if response.status().is_client_error() || response.status().is_server_error() {
-        bail!("the server answered HTTP {}", response.status());
-    }
-    Ok(())
-}
-
 // The declared type is not trusted.
 pub fn sniff_image(data: &[u8]) -> Option<&'static str> {
     let head = &data[..data.len().min(512)];

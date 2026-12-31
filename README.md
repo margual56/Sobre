@@ -122,7 +122,8 @@ them as a rough guide, not a ranking.
 - **Spam and blocking:** report spam, or block an address or a whole domain.
 - **Drafts** are saved while you write, in the Drafts folder of your account.
 - **A signature per account**, swapped when you change the sender.
-- **One-click unsubscribe** when a newsletter offers it.
+- **An unsubscribe button** that opens the page of the newsletter in your
+  browser, or sends the email when it only takes one.
 - **Undo** for sending, archiving, deleting and reporting spam, for about ten
   seconds.
 - **Sends when it can.** Without a connection, outgoing mail waits and leaves
@@ -221,7 +222,6 @@ so the Rust files named here are the only code that opens a connection.
 | Your DNS resolver | Adding an account; checking a sender | Lookups for the sender's domain (signature key, policy, logo) | [`trust/auth.rs`](src-tauri/src/trust/auth.rs), [`icons/mod.rs`](src-tauri/src/icons/mod.rs) |
 | The sender's website | Showing a sender icon (can be turned off) | A request for its icon | [`icons/mod.rs`](src-tauri/src/icons/mod.rs) |
 | Image hosts named in a message | Only after you click "Show images" | A plain request, no cookies or referrer | [`render/protocol.rs`](src-tauri/src/render/protocol.rs), [`net.rs`](src-tauri/src/net.rs) |
-| The sender's unsubscribe address | Only when you click Unsubscribe | The one-click request ([RFC 8058](https://www.rfc-editor.org/rfc/rfc8058)) or an email | [`commands.rs`](src-tauri/src/commands.rs) |
 | `api.github.com` and GitHub downloads | Update check at start, AppImage only (can be turned off) | Nothing about you | [`update.rs`](src-tauri/src/update.rs) |
 
 Two details worth knowing: DNS lookups tell your resolver which domains write

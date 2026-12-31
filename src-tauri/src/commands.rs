@@ -409,7 +409,6 @@ pub async fn get_message(state: Shared<'_>, id: i64) -> Cmd<MessageDetail> {
 }
 
 enum UnsubscribePlan {
-    OneClick(String),
     Mail {
         to: String,
         subject: String,
@@ -433,10 +432,6 @@ impl UnsubscribePlan {
                 .unwrap_or_default()
         };
         match self {
-            UnsubscribePlan::OneClick(url) => UnsubscribeOffer {
-                method: "one_click",
-                target: host(url),
-            },
             UnsubscribePlan::Mail { to, .. } => UnsubscribeOffer {
                 method: "mail",
                 target: to.clone(),
@@ -453,16 +448,15 @@ fn unsubscribe_plan(raw: &[u8], rendered_document: &str) -> Option<UnsubscribePl
     let header = parse::parse(raw)
         .and_then(|m| parse::list_unsubscribe(&m))
         .unwrap_or_default();
-    if let Some(url) = header.one_click {
-        return Some(UnsubscribePlan::OneClick(url));
-    }
-    if let Some((to, subject, body)) = header.mailto.as_deref().and_then(parse::parse_mailto) {
-        return Some(UnsubscribePlan::Mail { to, subject, body });
-    }
-    header
+    // Most pages have a form to submit, so a page is always left to the browser.
+    if let Some(url) = header
         .link
         .or_else(|| crate::render::sanitize::find_unsubscribe_link(rendered_document))
-        .map(UnsubscribePlan::Link)
+    {
+        return Some(UnsubscribePlan::Link(url));
+    }
+    let (to, subject, body) = parse::parse_mailto(&header.mailto?)?;
+    Some(UnsubscribePlan::Mail { to, subject, body })
 }
 
 #[tauri::command]
@@ -482,10 +476,6 @@ pub async fn unsubscribe(state: Shared<'_>, id: i64) -> Cmd<Option<String>> {
             match unsubscribe_plan(raw, &document)
                 .ok_or_else(|| anyhow!("this message offers no way to unsubscribe"))?
             {
-                UnsubscribePlan::OneClick(url) => {
-                    crate::net::post_form_public(&url, "List-Unsubscribe=One-Click").await?;
-                    Ok(None)
-                }
                 UnsubscribePlan::Mail { to, subject, body } => {
                     let account = state
                         .with_db(|c| store::account(c, row.account_id))?
@@ -1220,4 +1210,30 @@ pub async fn uninstall_app() -> Cmd<crate::install::InstallStatus> {
         })
         .await,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unsubscribing_prefers_a_page_over_an_email() {
+        let plan = |header: &str, body: &str| {
+            let raw = format!("From: a@b.example\r\n{header}\r\nhi");
+            unsubscribe_plan(raw.as_bytes(), body).map(|p| p.offer())
+        };
+        let both = "List-Unsubscribe: <mailto:leave@b.example>, <https://b.example/u>\r\n\
+                    List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n";
+        let mail = "List-Unsubscribe: <mailto:leave@b.example>\r\n";
+        let link = "<a href=\"https://c.example/u\">Unsubscribe</a>";
+        for (header, body, method, target) in [
+            (both, link, "link", "b.example"),
+            (mail, link, "link", "c.example"),
+            (mail, "", "mail", "leave@b.example"),
+        ] {
+            let offer = plan(header, body).unwrap();
+            assert_eq!((offer.method, offer.target.as_str()), (method, target));
+        }
+        assert!(plan("", "").is_none());
+    }
 }

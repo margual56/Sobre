@@ -173,19 +173,12 @@ pub fn part_by_cid<'a>(msg: &'a Message, cid: &str) -> Option<&'a mail_parser::M
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ListUnsubscribe {
-    pub one_click: Option<String>,
     pub link: Option<String>,
     pub mailto: Option<String>,
 }
 
 pub fn list_unsubscribe(msg: &Message) -> Option<ListUnsubscribe> {
     let header = raw_header(msg, "List-Unsubscribe")?;
-    let one_click_ok = raw_header(msg, "List-Unsubscribe-Post")
-        .map(|v| {
-            v.replace(' ', "")
-                .eq_ignore_ascii_case("List-Unsubscribe=One-Click")
-        })
-        .unwrap_or(false);
     let mut out = ListUnsubscribe::default();
     for piece in header.split('<').skip(1) {
         // Folding may have left spaces inside a long URL.
@@ -197,12 +190,7 @@ pub fn list_unsubscribe(msg: &Message) -> Option<ListUnsubscribe> {
             .filter(|c| !c.is_whitespace())
             .collect();
         let lower = target.to_ascii_lowercase();
-        if lower.starts_with("https://") {
-            if one_click_ok && out.one_click.is_none() {
-                out.one_click = Some(target.clone());
-            }
-            out.link.get_or_insert(target);
-        } else if lower.starts_with("http://") {
+        if lower.starts_with("https://") || lower.starts_with("http://") {
             out.link.get_or_insert(target);
         } else if lower.starts_with("mailto:") && target.contains('@') {
             out.mailto.get_or_insert(target);
@@ -287,12 +275,9 @@ mod tests {
 
     #[test]
     fn list_unsubscribe_header() {
-        let raw = b"From: news@example.com\r\nList-Unsubscribe: <mailto:leave@example.com?subject=unsub%20me>,\r\n <https://example.com/u?id=abc\r\n def>\r\nList-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n\r\nhi";
+        let raw = b"From: news@example.com\r\nList-Unsubscribe: <mailto:leave@example.com?subject=unsub%20me>,\r\n <https://example.com/u?id=abc\r\n def>\r\n\r\nhi";
         let u = list_unsubscribe(&parse(raw).unwrap()).unwrap();
-        assert_eq!(
-            u.one_click.as_deref(),
-            Some("https://example.com/u?id=abcdef")
-        );
+        assert_eq!(u.link.as_deref(), Some("https://example.com/u?id=abcdef"));
         assert_eq!(
             u.mailto.as_deref(),
             Some("mailto:leave@example.com?subject=unsub%20me")
@@ -302,16 +287,11 @@ mod tests {
             ("leave@example.com".into(), "unsub me".into(), String::new())
         );
 
-        let plain = list_unsubscribe(
-            &parse(b"From: a@b.c\r\nList-Unsubscribe: <https://example.com/u>\r\n\r\nhi").unwrap(),
-        )
-        .unwrap();
+        let http = parse(b"From: a@b.c\r\nList-Unsubscribe: <http://example.com/u>\r\n\r\nhi");
         assert_eq!(
-            (plain.one_click, plain.link.as_deref()),
-            (None, Some("https://example.com/u"))
+            list_unsubscribe(&http.unwrap()).unwrap().link.as_deref(),
+            Some("http://example.com/u")
         );
-        let http = list_unsubscribe(&parse(b"From: a@b.c\r\nList-Unsubscribe: <http://example.com/u>\r\nList-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n\r\nhi").unwrap()).unwrap();
-        assert!(http.one_click.is_none());
         assert!(list_unsubscribe(
             &parse(b"From: a@b.c\r\nList-Unsubscribe: <javascript:alert(1)>\r\n\r\nhi").unwrap()
         )
